@@ -1,0 +1,23 @@
+control_dt: 0.01  # policy period [s], same as the training environment
+
+# Policy files under resource/<policy_dir>/: actor.txt, mean.csv, var.csv
+policy_dir: random_init
+
+# Joint position target = nominal_joint_position + action_scale * action
+# Joint order: as in the URDF
+nominal_joint_position: [0.0, 0.63026, -1.29938, 0.0, 0.63026, -1.29938,
+                         0.0, 0.63026, -1.29938, 0.0, 0.63026, -1.29938]
+action_scale: 0.4
+
+p_gain: 100.0  # joint PD gains, same as the training environment
+d_gain: 1.0
+
+nominal_base_height: 0.5  # [m], height scan value where the map has no terrain
+height_map_name: local_grid_map  # made by the grid_mapping plugin
+
+# Plugins loaded with this controller
+plugin:
+  iekf:          # base state estimation
+    rate: 1
+  grid_mapping:  # height map around the robot
+    rate: 1
