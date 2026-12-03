@@ -116,9 +116,11 @@ bool RaisinHeightmapExampleController::reset() {
 }
 
 bool RaisinHeightmapExampleController::advance() {
-  // advance() is called faster than the policy runs.
-  const double now = 1e-9 * toNanoseconds(getCurrentTimestamp());
-  if (now - lastControlTime_ < controlDt_) {
+  // advance() is called faster than the policy runs. NodeClock follows the simulation or
+  // replay time, and the steady clock on the robot. A replay seek can move it back.
+  const double now = 1e-9 * NodeClock::now().time_since_epoch().count();
+  const double elapsed = now - lastControlTime_;
+  if (elapsed >= 0. && elapsed < controlDt_) {
     return true;
   }
   lastControlTime_ = now;
