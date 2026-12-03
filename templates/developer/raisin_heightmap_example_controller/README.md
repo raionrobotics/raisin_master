@@ -54,7 +54,7 @@ The order must match the training environment.
 
 The height grid is the one in rsg_anymal_terrain: x in {-0.4, -0.2, 0, 0.2, 0.4, 0.6, 0.8} m,
 y in {-0.3, -0.15, 0, 0.15, 0.3} m, turned with the heading only. The value at (x, y) is
-`base z - terrain height`. It does not use the feet, so the foot size does not enter it.
+`base z - terrain height`.
 Where the map has no terrain, the value is `nominal_base_height`.
 
 The observation is normalized as in RaisimGymTorch: `(obs - mean) / sqrt(var + 1e-8)`.
@@ -78,28 +78,16 @@ The policy runs every `control_dt`. The joint PD loop applies the target.
 2. Set `policy_dir: my_policy` in `config/params.yaml`.
 3. Build and install again.
 
-## Rename before use
+## Copy before use
 
 The robot node loads only `install/lib/lib<robot>_*_controller.so`, where `<robot>` is the
 prefix of the robot node (for example `raisin_<robot>_node`).
-Rename the package to `<robot>_<name>_controller` before you build it.
+Copy the template into `src/` under the name `<robot>_<name>_controller`.
+The package takes the folder name, so nothing inside needs renaming.
 `<name>` must have at least 3 characters. The node skips shorter names.
 
 ```bash
-NEW=<robot>_my_heightmap_controller   # replace <robot>
-cp -r templates/developer/raisin_heightmap_example_controller src/$NEW
-cd src/$NEW
-mv include/raisin_heightmap_example_controller include/$NEW
-mv src/raisin_heightmap_example_controller src/$NEW
-for f in $(find . -name 'raisin_heightmap_example_controller.*'); do
-  mv "$f" "${f/raisin_heightmap_example_controller/$NEW}"
-done
-grep -rl raisin_heightmap_example_controller . | xargs sed -i "s/raisin_heightmap_example_controller/$NEW/g"
-```
-
-Then build and install from the raisin_master root.
-
-```bash
+cp -r templates/developer/raisin_heightmap_example_controller src/<robot>_my_heightmap_controller
 raisin setup
 raisin build -t release -i
 ```

@@ -23,7 +23,8 @@ namespace controller
 namespace
 {
 
-constexpr char PACKAGE[] = "raisin_heightmap_example_controller";
+// The package folder name, set in CMakeLists.txt.
+constexpr char PACKAGE[] = PACKAGE_NAME;
 
 // Reads one value per line, as numpy.savetxt writes mean<N>.csv and var<N>.csv.
 bool readColumn(const std::filesystem::path& path, int size, Eigen::VectorXf& values) {
