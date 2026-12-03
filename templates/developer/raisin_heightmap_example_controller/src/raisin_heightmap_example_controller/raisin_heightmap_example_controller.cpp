@@ -35,7 +35,11 @@ bool readColumn(const std::filesystem::path& path, int size, Eigen::VectorXf& va
     if (!std::getline(file, line)) {
       return false;
     }
-    values[i] = std::stof(line);
+    try {
+      values[i] = std::stof(line);
+    } catch (const std::exception&) {
+      return false;
+    }
   }
   return true;
 }
@@ -55,6 +59,10 @@ bool RaisinHeightmapExampleController::create() {
   actionScale_ = param_("action_scale");
   nominalBaseHeight_ = param_("nominal_base_height");
   const Eigen::VectorXd nominalJoints = param_("nominal_joint_position");
+  if (robotHub_->getDOF() != JOINT_DIM + 6 || nominalJoints.size() != JOINT_DIM) {
+    RSWARN(PACKAGE << ": the robot and nominal_joint_position must have " << JOINT_DIM << " joints")
+    return false;
+  }
   nominalJoints_ = nominalJoints;
   pGain_.setZero(robotHub_->getDOF());
   dGain_.setZero(robotHub_->getDOF());
@@ -85,6 +93,10 @@ bool RaisinHeightmapExampleController::init() {
   heightMap_ =
     dynamic_cast<raisim::HeightMap*>(worldHub_.getObject(std::string(param_("height_map_name"))));
   worldHub_.unlockMutex();
+  if (!heightMap_) {
+    RSWARN(PACKAGE << ": height map " << std::string(param_("height_map_name"))
+                   << " not found, using nominal_base_height for every height")
+  }
 
   robotHub_->lockMutex();
   robotHub_->getState(gc_, gv_);
