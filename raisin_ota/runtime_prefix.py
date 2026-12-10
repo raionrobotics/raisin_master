@@ -29,6 +29,7 @@ import json
 import os
 import shutil
 import stat
+import tempfile
 from pathlib import Path
 from typing import Collection, List
 
@@ -69,7 +70,8 @@ def deploy_packages(
 
     Writes `RELEASE_MANIFEST` at the top of `prefix`, naming the one archive
     every package came from. The node and the GUI compare it to tell whether
-    the robot and the controller run the same release.
+    the robot and the controller run the same release. The old one is removed
+    before the first copy, so a failed or source-only assembly leaves none.
 
     Returns:
         The package directories copied, in the order they were copied.
@@ -92,12 +94,16 @@ def deploy_packages(
         # .../install/<package>/<os>/<os_version>/<arch>/<build_type>
         if source.parents[3].name in skip:
             continue
+        if not deployed:
+            (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
         shutil.copytree(source, prefix, dirs_exist_ok=True)
         deployed.append(source)
 
     _make_executable(prefix / "bin")
     if deployed:
         write_release_manifest(prefix, deployed, source_overlay=bool(skip))
+    elif skip:
+        (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
     return deployed
 
 
@@ -119,16 +125,17 @@ def write_release_manifest(
         if not isinstance(metadata, dict) or metadata.get("source") != "archive":
             identities.add(None)
             continue
-        identities.add((
-            metadata.get("archiveName"),
-            metadata.get("archiveVersion"),
-            metadata.get("archiveId"),
-        ))
+        identity = tuple(
+            metadata.get(key) for key in ("archiveName", "archiveVersion", "archiveId")
+        )
+        if not all(isinstance(value, str) and value for value in identity):
+            identity = None
+        identities.add(identity)
 
     single = next(iter(identities)) if len(identities) == 1 else None
     if source_overlay:
         state = "source_overlay"
-    elif single is not None and all(single):
+    elif single is not None:
         state = "archive"
     else:
         state = "mixed"
@@ -139,10 +146,15 @@ def write_release_manifest(
         "archiveVersion": version,
         "archiveId": archive_id,
     }
-    target = prefix / RELEASE_MANIFEST
-    partial = target.with_name(target.name + ".partial")
-    partial.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    os.replace(partial, target)
+    fd, partial = tempfile.mkstemp(dir=prefix, prefix=RELEASE_MANIFEST + ".", suffix=".partial")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(manifest, indent=2) + "\n")
+        os.chmod(partial, 0o644)
+        os.replace(partial, prefix / RELEASE_MANIFEST)
+    except BaseException:
+        Path(partial).unlink(missing_ok=True)
+        raise
 
 
 def make_scripts_executable(prefix: Path) -> None:

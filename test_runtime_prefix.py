@@ -10,11 +10,13 @@ motivated the module is `test_a_leftover_src_changes_nothing`: a robot with a
 
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -114,6 +116,52 @@ class TestReleaseManifest(RuntimePrefixTestCase):
 
         self.assertEqual(self.manifest()["state"], "source_overlay")
         self.assertEqual(self.manifest()["archiveVersion"], "1.0.351")
+
+    def an_old_manifest(self):
+        self.prefix.mkdir(parents=True, exist_ok=True)
+        (self.prefix / runtime_prefix.RELEASE_MANIFEST).write_text('{"state": "archive"}')
+
+    def test_a_failed_copy_leaves_no_manifest(self):
+        self.an_old_manifest()
+        self.a_delivered_package("raisin", {"ota-install.json": archive_metadata()})
+        self.a_delivered_package("raisin_gui", {"ota-install.json": archive_metadata()})
+        copytree = shutil.copytree
+        calls = []
+
+        def copy_then_fail(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 2:
+                raise OSError("disk full")
+            return copytree(*args, **kwargs)
+
+        with mock.patch.object(runtime_prefix.shutil, "copytree", copy_then_fail):
+            with self.assertRaises(OSError):
+                runtime_prefix.deploy_packages(self.context, self.prefix)
+
+        self.assertFalse((self.prefix / runtime_prefix.RELEASE_MANIFEST).exists())
+
+    def test_an_assembly_built_only_from_source_removes_the_old_manifest(self):
+        self.an_old_manifest()
+        self.a_delivered_package("raisin", {"ota-install.json": archive_metadata()})
+
+        runtime_prefix.deploy_packages(self.context, self.prefix, skip={"raisin"})
+
+        self.assertFalse((self.prefix / runtime_prefix.RELEASE_MANIFEST).exists())
+
+    def test_an_identity_that_is_not_a_string_is_mixed(self):
+        self.a_delivered_package("raisin", {"ota-install.json": archive_metadata(version=351)})
+
+        runtime_prefix.deploy_packages(self.context, self.prefix)
+
+        self.assertEqual(self.manifest()["state"], "mixed")
+
+    def test_only_the_manifest_is_left_at_the_top(self):
+        self.a_delivered_package("raisin", {"ota-install.json": archive_metadata()})
+
+        runtime_prefix.deploy_packages(self.context, self.prefix)
+
+        self.assertEqual(list(self.prefix.glob(runtime_prefix.RELEASE_MANIFEST + "*")),
+                         [self.prefix / runtime_prefix.RELEASE_MANIFEST])
 
 
 class TestDeployPackages(RuntimePrefixTestCase):
