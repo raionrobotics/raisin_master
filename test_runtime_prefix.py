@@ -8,6 +8,7 @@ motivated the module is `test_a_leftover_src_changes_nothing`: a robot with a
 `src/` checkout failed its OTA install inside setup's source guard.
 """
 
+import json
 import os
 import stat
 import sys
@@ -58,6 +59,61 @@ class RuntimePrefixTestCase(unittest.TestCase):
 
     def read(self, relative):
         return (self.prefix / relative).read_text(encoding="utf-8")
+
+
+def archive_metadata(name="raisin-robot-nightly", version="1.0.351", archive_id="a1"):
+    return json.dumps({
+        "source": "archive",
+        "archiveName": name,
+        "archiveVersion": version,
+        "archiveId": archive_id,
+    })
+
+
+class TestReleaseManifest(RuntimePrefixTestCase):
+    def manifest(self):
+        return json.loads(self.read(runtime_prefix.RELEASE_MANIFEST))
+
+    def test_packages_from_one_archive_name_it(self):
+        self.a_delivered_package("raisin", {"ota-install.json": archive_metadata()})
+        self.a_delivered_package("raisin_gui", {"ota-install.json": archive_metadata()})
+
+        runtime_prefix.deploy_packages(self.context, self.prefix)
+
+        self.assertEqual(self.manifest(), {
+            "state": "archive",
+            "archiveName": "raisin-robot-nightly",
+            "archiveVersion": "1.0.351",
+            "archiveId": "a1",
+        })
+
+    def test_packages_from_two_archives_are_mixed(self):
+        self.a_delivered_package("raisin", {"ota-install.json": archive_metadata()})
+        self.a_delivered_package(
+            "raisin_gui", {"ota-install.json": archive_metadata(version="1.0.199", archive_id="b2")}
+        )
+
+        runtime_prefix.deploy_packages(self.context, self.prefix)
+
+        self.assertEqual(self.manifest()["state"], "mixed")
+        self.assertIsNone(self.manifest()["archiveVersion"])
+
+    def test_a_package_without_archive_metadata_makes_it_mixed(self):
+        self.a_delivered_package("raisin", {"ota-install.json": archive_metadata()})
+        self.a_delivered_package("raisin_gui", {"bin/raisin_gui": "gui"})
+
+        runtime_prefix.deploy_packages(self.context, self.prefix)
+
+        self.assertEqual(self.manifest()["state"], "mixed")
+
+    def test_skipped_repositories_mark_a_source_overlay_of_the_archive(self):
+        self.a_delivered_package("raisin", {"ota-install.json": archive_metadata()})
+        self.a_delivered_package("raisin_gui", {"ota-install.json": archive_metadata()})
+
+        runtime_prefix.deploy_packages(self.context, self.prefix, skip={"raisin_gui"})
+
+        self.assertEqual(self.manifest()["state"], "source_overlay")
+        self.assertEqual(self.manifest()["archiveVersion"], "1.0.351")
 
 
 class TestDeployPackages(RuntimePrefixTestCase):

@@ -25,13 +25,16 @@ the agent and arrives with it.
 """
 
 import glob
+import json
 import os
 import shutil
 import stat
 from pathlib import Path
 from typing import Collection, List
 
-from .client import OtaContext, safe_component
+from .client import _INSTALL_METADATA_FILE, OtaContext, safe_component
+
+RELEASE_MANIFEST = "ota-release.json"
 
 MANAGED_PREFIX_MAX_ENTRIES = 65536
 _MANAGED_ACL = {"system.posix_acl_access", "system.posix_acl_default"}
@@ -64,6 +67,10 @@ def deploy_packages(
     Raises on the first copy that fails. A prefix missing packages and
     reported as deployed is a node that starts on half a release.
 
+    Writes `RELEASE_MANIFEST` at the top of `prefix`, naming the one archive
+    every package came from. The node and the GUI compare it to tell whether
+    the robot and the controller run the same release.
+
     Returns:
         The package directories copied, in the order they were copied.
     """
@@ -89,7 +96,53 @@ def deploy_packages(
         deployed.append(source)
 
     _make_executable(prefix / "bin")
+    if deployed:
+        write_release_manifest(prefix, deployed, source_overlay=bool(skip))
     return deployed
+
+
+def write_release_manifest(
+    prefix: Path, deployed: Collection[Path], source_overlay: bool
+) -> None:
+    """Record which archive `prefix` was assembled from.
+
+    `state` is `archive` when every package carries the same archive identity,
+    `source_overlay` when some repositories are built from source on top, and
+    `mixed` otherwise. The identity is filled in only when it is one.
+    """
+    identities = set()
+    for source in deployed:
+        try:
+            metadata = json.loads((source / _INSTALL_METADATA_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            metadata = None
+        if not isinstance(metadata, dict) or metadata.get("source") != "archive":
+            identities.add(None)
+            continue
+        identities.add((
+            metadata.get("archiveName"),
+            metadata.get("archiveVersion"),
+            metadata.get("archiveId"),
+        ))
+
+    single = next(iter(identities)) if len(identities) == 1 else None
+    if source_overlay:
+        state = "source_overlay"
+    elif single is not None and all(single):
+        state = "archive"
+    else:
+        state = "mixed"
+    name, version, archive_id = single if single is not None else (None, None, None)
+    manifest = {
+        "state": state,
+        "archiveName": name,
+        "archiveVersion": version,
+        "archiveId": archive_id,
+    }
+    target = prefix / RELEASE_MANIFEST
+    partial = target.with_name(target.name + ".partial")
+    partial.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    os.replace(partial, target)
 
 
 def make_scripts_executable(prefix: Path) -> None:
