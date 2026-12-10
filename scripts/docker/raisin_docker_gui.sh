@@ -46,6 +46,7 @@ if ! $IN_CONTAINER; then
     ln -sf "$KEY" "$GUI_HOME/.raisim/activation.raisim"
   fi
   cd "$WS"
+  export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}
   source ./ld_prefix_path.sh > /dev/null
   HOME=$GUI_HOME exec ./install/bin/raisin_gui
 fi
