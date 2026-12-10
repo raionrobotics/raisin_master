@@ -38,6 +38,10 @@ ensure_network() {
   check_network
 }
 
+require_machine_id() {
+  [ -f /etc/machine-id ] || die "/etc/machine-id not found; the raisim licence check reads it"
+}
+
 ensure_image() {
   docker image inspect "$IMAGE" > /dev/null 2>&1 ||
     docker build -t "$IMAGE" -f "$DOCKER_DIR/Dockerfile.runtime" "$DOCKER_DIR"
@@ -59,6 +63,7 @@ run_detached() {
   local name=$1
   shift
   local id
+  require_machine_id
   id=$(docker run -d --init --name "$name" --label "$OWNER_LABEL" --network "$NET" \
     --hostname "$(hostname)" -v /etc/machine-id:/etc/machine-id:ro -u "$(id -u):$(id -g)" "$@")
   sleep 2

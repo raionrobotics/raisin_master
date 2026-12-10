@@ -38,6 +38,7 @@ for key in robot_nickname network_interface modules; do
   [ "$(grep -c "^${key}:" "$PARAM_PATH")" -eq 1 ] || die "$PARAM_PATH must have exactly one '${key}:' line"
 done
 
+require_machine_id
 ensure_network
 ensure_image
 

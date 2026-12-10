@@ -55,12 +55,20 @@ if ! $IN_CONTAINER; then
 fi
 
 [ -n "${DISPLAY:-}" ] || die "DISPLAY is not set"
+require_machine_id
 ensure_image
 key_mount "$GUI_HOME"
 remove_own "$CONTAINER"
+XAUTH=${XAUTHORITY:-$HOME/.Xauthority}
+XAUTH_MOUNT=()
+if [ -f "$XAUTH" ]; then
+  XAUTH=$(readlink -f "$XAUTH")
+  touch "$GUI_HOME/.Xauthority"
+  XAUTH_MOUNT=(-v "$XAUTH:$GUI_HOME/.Xauthority:ro" -e XAUTHORITY="$GUI_HOME/.Xauthority")
+fi
 # Xvfb and the containerised Mesa have no multisample GLX visual; EGL avoids a 0x0 window.
 run_detached "$CONTAINER" --shm-size 2g -e HOME="$GUI_HOME" -v "$GUI_HOME:$GUI_HOME" "${KEY_MOUNT[@]}" \
-  -e DISPLAY="$DISPLAY" -e SDL_VIDEO_X11_FORCE_EGL=1 -v /tmp/.X11-unix:/tmp/.X11-unix \
+  -e DISPLAY="$DISPLAY" -e SDL_VIDEO_X11_FORCE_EGL=1 -v /tmp/.X11-unix:/tmp/.X11-unix "${XAUTH_MOUNT[@]}" \
   -v "$WS:$WS:ro" -w "$WS" \
   "$IMAGE" bash -c "source ./ld_prefix_path.sh > /dev/null && exec ./install/bin/raisin_gui"
 echo "GUI started: docker logs -f $CONTAINER"
