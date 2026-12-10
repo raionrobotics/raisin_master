@@ -88,17 +88,21 @@ def deploy_packages(
         "*",
     )
     deployed = []
-    for source in glob.glob(pattern):
-        source = Path(source)
-        if not source.is_dir():
-            continue
-        # .../install/<package>/<os>/<os_version>/<arch>/<build_type>
-        if source.parents[3].name in skip:
-            continue
-        if not deployed:
-            (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
-        shutil.copytree(source, prefix, dirs_exist_ok=True)
-        deployed.append(source)
+    try:
+        for source in glob.glob(pattern):
+            source = Path(source)
+            if not source.is_dir():
+                continue
+            # .../install/<package>/<os>/<os_version>/<arch>/<build_type>
+            if source.parents[3].name in skip:
+                continue
+            if not deployed:
+                (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
+            shutil.copytree(source, prefix, dirs_exist_ok=True)
+            deployed.append(source)
+    except BaseException:
+        (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
+        raise
 
     _make_executable(prefix / "bin")
     if deployed:

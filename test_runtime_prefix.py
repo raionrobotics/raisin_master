@@ -169,6 +169,23 @@ class TestReleaseManifest(RuntimePrefixTestCase):
 
         self.assertEqual(self.manifest()["state"], "archive")
 
+    def test_a_failed_copy_removes_a_manifest_a_package_shipped(self):
+        self.a_delivered_package("raisin", {
+            "ota-install.json": archive_metadata(),
+            runtime_prefix.RELEASE_MANIFEST: '{"state": "archive", "archiveVersion": "9"}',
+        })
+        copytree = shutil.copytree
+
+        def copy_then_fail(*args, **kwargs):
+            copytree(*args, **kwargs)
+            raise OSError("disk full")
+
+        with mock.patch.object(runtime_prefix.shutil, "copytree", copy_then_fail):
+            with self.assertRaises(OSError):
+                runtime_prefix.deploy_packages(self.context, self.prefix)
+
+        self.assertFalse((self.prefix / runtime_prefix.RELEASE_MANIFEST).exists())
+
     def test_an_identity_that_is_not_a_string_is_mixed(self):
         self.a_delivered_package("raisin", {"ota-install.json": archive_metadata(version=351)})
 

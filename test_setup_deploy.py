@@ -104,6 +104,16 @@ class TestSetupDeploy(unittest.TestCase):
 
         self.assertEqual(self.manifest_state(), "archive")
 
+    def test_a_src_link_ignored_by_one_of_its_names_still_marks_a_source_overlay(self):
+        self.an_installed_package("raisin", {"ota-install.json": ARCHIVE_METADATA})
+        self.a_src_checkout("my_plugin")
+        self.ignored = {"some_alias"}
+
+        with patch.object(cli_setup, "get_repo_name_from_path", return_value="some_alias"):
+            cli_setup.deploy_install_packages()
+
+        self.assertEqual(self.manifest_state(), "source_overlay")
+
     def test_generated_headers_of_a_deployed_package_are_collected(self):
         self.an_installed_package(
             "raisin", {"generated/include/raisin/msg/pose.hpp": "header"}

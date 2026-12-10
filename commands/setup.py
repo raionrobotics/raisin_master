@@ -1826,7 +1826,7 @@ def deploy_install_packages():
         workspace / "install",
         skip=_packages_built_from_src(workspace, ignored),
         source_overlay=src.is_dir() and any(
-            p.is_dir() and not {p.name, get_repo_name_from_path(p)} & ignored
+            p.is_dir() and not {p.name, get_repo_name_from_path(p) or p.name} <= ignored
             for p in src.iterdir()
         ),
     )
