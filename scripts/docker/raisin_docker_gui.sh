@@ -29,12 +29,14 @@ GUI_PARAMS=$WS/install/config/raisin_gui/config/params.yaml
 [ -f "$GUI_PARAMS" ] || die "$GUI_PARAMS not found"
 ! grep -q '^network_interface:' "$GUI_PARAMS" || die "$GUI_PARAMS already sets network_interface"
 docker network inspect "$NET" > /dev/null 2>&1 || die "network $NET not found; start a node first"
+check_network
 
 if $IN_CONTAINER; then
   IFACE=eth0
 else
   IFACE=$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' "$NET")
   [ -n "$IFACE" ] || IFACE=br-$(docker network inspect -f '{{.Id}}' "$NET" | cut -c1-12)
+  ip link show "$IFACE" > /dev/null 2>&1 || die "bridge interface $IFACE of network $NET not found on this computer"
 fi
 mkdir -p "$GUI_HOME/.raisin/raisin_gui"
 cp "$GUI_PARAMS" "$GUI_HOME/.raisin/raisin_gui/params.yaml"
@@ -48,6 +50,7 @@ if ! $IN_CONTAINER; then
   cd "$WS"
   export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}
   source ./ld_prefix_path.sh > /dev/null
+  export XAUTHORITY=${XAUTHORITY:-$HOME/.Xauthority}
   HOME=$GUI_HOME exec ./install/bin/raisin_gui
 fi
 

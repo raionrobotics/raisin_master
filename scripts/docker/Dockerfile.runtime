@@ -44,7 +44,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libspdlog1.12 \
       libspeexdsp1 \
       libssh2-1t64 \
-      libusb-1.0-0 \
       libusb-1.0-0-dev \
       libuv1t64 \
       libwebp7 \

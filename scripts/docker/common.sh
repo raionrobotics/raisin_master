@@ -29,9 +29,13 @@ remove_own() {
   fi
 }
 
+check_network() {
+  [ "$(docker network inspect -f '{{.Driver}}' "$NET")" = bridge ] || die "network $NET is not a bridge network"
+}
+
 ensure_network() {
   docker network inspect "$NET" > /dev/null 2>&1 || docker network create "$NET" > /dev/null
-  [ "$(docker network inspect -f '{{.Driver}}' "$NET")" = bridge ] || die "network $NET is not a bridge network"
+  check_network
 }
 
 ensure_image() {
@@ -54,11 +58,12 @@ key_mount() {
 run_detached() {
   local name=$1
   shift
-  docker run -d --init --name "$name" --label "$OWNER_LABEL" --network "$NET" \
-    --hostname "$(hostname)" -v /etc/machine-id:/etc/machine-id:ro -u "$(id -u):$(id -g)" "$@" > /dev/null
+  local id
+  id=$(docker run -d --init --name "$name" --label "$OWNER_LABEL" --network "$NET" \
+    --hostname "$(hostname)" -v /etc/machine-id:/etc/machine-id:ro -u "$(id -u):$(id -g)" "$@")
   sleep 2
-  if [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]; then
-    docker logs --tail 20 "$name" >&2
+  if [ "$(docker inspect -f '{{.State.Running}}' "$id")" != true ]; then
+    docker logs --tail 20 "$id" >&2
     die "container $name stopped right after starting"
   fi
 }

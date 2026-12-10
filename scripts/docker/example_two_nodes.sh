@@ -5,18 +5,30 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+NODES=(robot1 robot2)
+
+down() {
+  local rc=0
+  "$HERE/raisin_docker_gui.sh" --down || rc=1
+  for n in "${NODES[@]}"; do "$HERE/raisin_docker_node.sh" --down "$n" || rc=1; done
+  return $rc
+}
+
 case "${1:-}" in
   up)
     WS=${2:-.}
-    trap '"$0" down' ERR
-    "$HERE/raisin_docker_node.sh" robot1 "$WS"
-    "$HERE/raisin_docker_node.sh" robot2 "$WS"
+    for c in gui "${NODES[@]}"; do
+      if [ -n "$(docker ps -aq --filter "name=^$(id -un)_raisin_${c}$")" ]; then
+        echo "$(id -un)_raisin_${c} already exists; run '$0 down' first" >&2
+        exit 1
+      fi
+    done
+    trap 'rc=$?; down; exit $rc' ERR
+    for n in "${NODES[@]}"; do "$HERE/raisin_docker_node.sh" "$n" "$WS"; done
     "$HERE/raisin_docker_gui.sh" --container "$WS"
     ;;
   down)
-    "$HERE/raisin_docker_gui.sh" --down
-    "$HERE/raisin_docker_node.sh" --down robot1
-    "$HERE/raisin_docker_node.sh" --down robot2
+    down
     ;;
   *)
     echo "usage: $0 up [workspace] | down" >&2

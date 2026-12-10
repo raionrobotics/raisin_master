@@ -26,7 +26,7 @@ fi
 NAME=$1
 check_name "$NAME"
 [[ "$ROBOT" =~ ^[a-z0-9_]+$ ]] || die "RAISIN_ROBOT must be lower-case letters, digits or '_': '$ROBOT'"
-[[ "$MODULES" =~ ^\[[A-Za-z0-9_,\ -]*\]$ ]] || die "RAISIN_MODULES must look like [a, b]: '$MODULES'"
+[[ "$MODULES" =~ ^\[([A-Za-z0-9_-]+(,\ *[A-Za-z0-9_-]+)*)?\]$ ]] || die "RAISIN_MODULES must look like [a, b]: '$MODULES'"
 WS=$(cd "${2:-.}" && pwd)
 BIN=raisin_${ROBOT}_node
 [ -x "$WS/install/bin/$BIN" ] || die "$WS/install/bin/$BIN not found; build the workspace first"
