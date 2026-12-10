@@ -58,12 +58,13 @@ class RuntimePrefixError(ValueError):
 
 
 def deploy_packages(
-    context: OtaContext, prefix: Path, skip: Collection[str] = ()
+    context: OtaContext, prefix: Path, skip: Collection[str] = (), source_overlay: bool = False
 ) -> List[Path]:
     """Copy every delivered package built for this platform into `prefix`.
 
     Build types of one package are merged into the same prefix. Packages named
-    in `skip` are left out.
+    in `skip` are left out. `source_overlay` says source builds will be
+    installed on top, as skipping does.
 
     Raises on the first copy that fails. A prefix missing packages and
     reported as deployed is a node that starts on half a release.
@@ -101,8 +102,8 @@ def deploy_packages(
 
     _make_executable(prefix / "bin")
     if deployed:
-        write_release_manifest(prefix, deployed, source_overlay=bool(skip))
-    elif skip:
+        write_release_manifest(prefix, deployed, source_overlay=source_overlay or bool(skip))
+    elif skip or source_overlay:
         (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
     return deployed
 
@@ -204,8 +205,12 @@ def assemble(context: OtaContext, home: Path) -> List[Path]:
     prefix.mkdir(parents=True)
 
     deployed = deploy_packages(context, prefix)
-    make_scripts_executable(prefix)
-    copy_device_resources(prefix, home)
+    try:
+        make_scripts_executable(prefix)
+        copy_device_resources(prefix, home)
+    except BaseException:
+        (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
+        raise
     return deployed
 
 

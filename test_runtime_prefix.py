@@ -148,6 +148,27 @@ class TestReleaseManifest(RuntimePrefixTestCase):
 
         self.assertFalse((self.prefix / runtime_prefix.RELEASE_MANIFEST).exists())
 
+    def test_source_builds_to_come_mark_a_source_overlay(self):
+        self.a_delivered_package("raisin", {"ota-install.json": archive_metadata()})
+
+        runtime_prefix.deploy_packages(self.context, self.prefix, source_overlay=True)
+
+        self.assertEqual(self.manifest()["state"], "source_overlay")
+
+    def test_a_source_build_over_nothing_delivered_removes_the_old_manifest(self):
+        self.an_old_manifest()
+
+        runtime_prefix.deploy_packages(self.context, self.prefix, source_overlay=True)
+
+        self.assertFalse((self.prefix / runtime_prefix.RELEASE_MANIFEST).exists())
+
+    def test_a_call_that_changes_nothing_keeps_the_manifest(self):
+        self.an_old_manifest()
+
+        runtime_prefix.deploy_packages(self.context, self.prefix)
+
+        self.assertEqual(self.manifest()["state"], "archive")
+
     def test_an_identity_that_is_not_a_string_is_mixed(self):
         self.a_delivered_package("raisin", {"ota-install.json": archive_metadata(version=351)})
 
@@ -325,6 +346,17 @@ class TestAssemble(RuntimePrefixTestCase):
         self.assertEqual(
             [p for p in self.prefix.rglob("*") if "from_src" in p.name], []
         )
+
+    def test_a_failure_after_the_copy_leaves_no_manifest(self):
+        self.a_delivered_package("raisin", {"ota-install.json": archive_metadata()})
+
+        with mock.patch.object(
+            runtime_prefix, "copy_device_resources", side_effect=OSError("disk full")
+        ):
+            with self.assertRaises(OSError):
+                runtime_prefix.assemble(self.context, self.home)
+
+        self.assertFalse((self.prefix / runtime_prefix.RELEASE_MANIFEST).exists())
 
     def test_the_prefix_starts_empty(self):
         self.a_delivered_package("raisin", {"lib/libraisin.so": "new"})
