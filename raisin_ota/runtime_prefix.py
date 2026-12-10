@@ -70,8 +70,7 @@ def deploy_packages(
     reported as deployed is a node that starts on half a release.
 
     Writes `RELEASE_MANIFEST` at the top of `prefix`, naming the one archive
-    every package came from. The node and the GUI compare it to tell whether
-    the robot and the controller run the same release. The old one is removed
+    every package came from. The old one is removed
     before the first copy, so a failed or source-only assembly leaves none.
 
     Returns:
@@ -100,15 +99,15 @@ def deploy_packages(
                 (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
             shutil.copytree(source, prefix, dirs_exist_ok=True)
             deployed.append(source)
+
+        _make_executable(prefix / "bin")
+        if deployed:
+            write_release_manifest(prefix, deployed, source_overlay=source_overlay or bool(skip))
+        elif skip or source_overlay:
+            (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
     except BaseException:
         (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
         raise
-
-    _make_executable(prefix / "bin")
-    if deployed:
-        write_release_manifest(prefix, deployed, source_overlay=source_overlay or bool(skip))
-    elif skip or source_overlay:
-        (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
     return deployed
 
 

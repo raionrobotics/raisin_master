@@ -169,6 +169,29 @@ class TestReleaseManifest(RuntimePrefixTestCase):
 
         self.assertEqual(self.manifest()["state"], "archive")
 
+    def test_a_manifest_a_package_shipped_is_replaced_by_the_assembled_one(self):
+        self.a_delivered_package("raisin", {
+            "ota-install.json": archive_metadata(),
+            runtime_prefix.RELEASE_MANIFEST: '{"state": "archive", "archiveVersion": "9"}',
+        })
+
+        runtime_prefix.deploy_packages(self.context, self.prefix)
+
+        manifest = json.loads((self.prefix / runtime_prefix.RELEASE_MANIFEST).read_text())
+        self.assertNotEqual(manifest.get("archiveVersion"), "9")
+
+    def test_a_failed_manifest_write_removes_a_manifest_a_package_shipped(self):
+        self.a_delivered_package("raisin", {
+            "ota-install.json": archive_metadata(),
+            runtime_prefix.RELEASE_MANIFEST: '{"state": "archive", "archiveVersion": "9"}',
+        })
+
+        with mock.patch.object(runtime_prefix.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                runtime_prefix.deploy_packages(self.context, self.prefix)
+
+        self.assertEqual(sorted(p.name for p in self.prefix.glob(runtime_prefix.RELEASE_MANIFEST + "*")), [])
+
     def test_a_failed_copy_removes_a_manifest_a_package_shipped(self):
         self.a_delivered_package("raisin", {
             "ota-install.json": archive_metadata(),
