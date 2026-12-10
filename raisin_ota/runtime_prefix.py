@@ -25,13 +25,17 @@ the agent and arrives with it.
 """
 
 import glob
+import json
 import os
 import shutil
 import stat
+import tempfile
 from pathlib import Path
 from typing import Collection, List
 
-from .client import OtaContext, safe_component
+from .client import _INSTALL_METADATA_FILE, OtaContext, safe_component
+
+RELEASE_MANIFEST = "ota-release.json"
 
 MANAGED_PREFIX_MAX_ENTRIES = 65536
 _MANAGED_ACL = {"system.posix_acl_access", "system.posix_acl_default"}
@@ -54,15 +58,20 @@ class RuntimePrefixError(ValueError):
 
 
 def deploy_packages(
-    context: OtaContext, prefix: Path, skip: Collection[str] = ()
+    context: OtaContext, prefix: Path, skip: Collection[str] = (), source_overlay: bool = False
 ) -> List[Path]:
     """Copy every delivered package built for this platform into `prefix`.
 
     Build types of one package are merged into the same prefix. Packages named
-    in `skip` are left out.
+    in `skip` are left out. `source_overlay` says source builds will be
+    installed on top, as skipping does.
 
     Raises on the first copy that fails. A prefix missing packages and
     reported as deployed is a node that starts on half a release.
+
+    Writes `RELEASE_MANIFEST` at the top of `prefix`, naming the one archive
+    every package came from. The old one is removed
+    before the first copy, so a failed or source-only assembly leaves none.
 
     Returns:
         The package directories copied, in the order they were copied.
@@ -78,18 +87,78 @@ def deploy_packages(
         "*",
     )
     deployed = []
-    for source in glob.glob(pattern):
-        source = Path(source)
-        if not source.is_dir():
-            continue
-        # .../install/<package>/<os>/<os_version>/<arch>/<build_type>
-        if source.parents[3].name in skip:
-            continue
-        shutil.copytree(source, prefix, dirs_exist_ok=True)
-        deployed.append(source)
+    try:
+        for source in glob.glob(pattern):
+            source = Path(source)
+            if not source.is_dir():
+                continue
+            # .../install/<package>/<os>/<os_version>/<arch>/<build_type>
+            if source.parents[3].name in skip:
+                continue
+            if not deployed:
+                (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
+            shutil.copytree(source, prefix, dirs_exist_ok=True)
+            deployed.append(source)
 
-    _make_executable(prefix / "bin")
+        _make_executable(prefix / "bin")
+        if deployed:
+            write_release_manifest(prefix, deployed, source_overlay=source_overlay or bool(skip))
+        elif skip or source_overlay:
+            (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
+    except BaseException:
+        (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
+        raise
     return deployed
+
+
+def write_release_manifest(
+    prefix: Path, deployed: Collection[Path], source_overlay: bool
+) -> None:
+    """Record which archive `prefix` was assembled from.
+
+    `state` is `archive` when every package carries the same archive identity,
+    `source_overlay` when some repositories are built from source on top, and
+    `mixed` otherwise. The identity is filled in only when it is one.
+    """
+    identities = set()
+    for source in deployed:
+        try:
+            metadata = json.loads((source / _INSTALL_METADATA_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            metadata = None
+        if not isinstance(metadata, dict) or metadata.get("source") != "archive":
+            identities.add(None)
+            continue
+        identity = tuple(
+            metadata.get(key) for key in ("archiveName", "archiveVersion", "archiveId")
+        )
+        if not all(isinstance(value, str) and value for value in identity):
+            identity = None
+        identities.add(identity)
+
+    single = next(iter(identities)) if len(identities) == 1 else None
+    if source_overlay:
+        state = "source_overlay"
+    elif single is not None:
+        state = "archive"
+    else:
+        state = "mixed"
+    name, version, archive_id = single if single is not None else (None, None, None)
+    manifest = {
+        "state": state,
+        "archiveName": name,
+        "archiveVersion": version,
+        "archiveId": archive_id,
+    }
+    fd, partial = tempfile.mkstemp(dir=prefix, prefix=RELEASE_MANIFEST + ".", suffix=".partial")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(manifest, indent=2) + "\n")
+        os.chmod(partial, 0o644)
+        os.replace(partial, prefix / RELEASE_MANIFEST)
+    except BaseException:
+        Path(partial).unlink(missing_ok=True)
+        raise
 
 
 def make_scripts_executable(prefix: Path) -> None:
@@ -139,8 +208,12 @@ def assemble(context: OtaContext, home: Path) -> List[Path]:
     prefix.mkdir(parents=True)
 
     deployed = deploy_packages(context, prefix)
-    make_scripts_executable(prefix)
-    copy_device_resources(prefix, home)
+    try:
+        make_scripts_executable(prefix)
+        copy_device_resources(prefix, home)
+    except BaseException:
+        (prefix / RELEASE_MANIFEST).unlink(missing_ok=True)
+        raise
     return deployed
 
 

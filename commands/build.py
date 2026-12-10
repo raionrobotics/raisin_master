@@ -22,6 +22,7 @@ from commands.utils import (
     get_default_portable_march,
 )
 from commands.cmake_definitions import cmake_definition_args
+from raisin_ota import runtime_prefix
 
 
 def _resolve_default_python(script_directory):
@@ -60,6 +61,8 @@ def build_command(
     """
     check_supported_architecture()
     script_directory = g.script_directory
+    if to_install:
+        (Path(script_directory) / "install" / runtime_prefix.RELEASE_MANIFEST).unlink(missing_ok=True)
     extra_cmake_args = cmake_definition_args(cmake_defines)
     developer_env = g.developer_env
     ninja_path = g.ninja_path

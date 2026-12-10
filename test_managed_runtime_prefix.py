@@ -604,3 +604,9 @@ def test_output_scan_permission_error_cannot_skip_executable_normalization(
     assert injected and identity(marked.marker) == marker
     assert identity(marked.prefix)[:5] == root
     assert (snapshot(marked.selected), snapshot(marked.home)) == inputs
+
+
+def test_a_managed_prefix_carries_no_release_manifest(marked):
+    populate(marked)
+
+    assert not (marked.prefix / runtime.RELEASE_MANIFEST).exists()

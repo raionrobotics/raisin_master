@@ -6,6 +6,7 @@ each deployed package's generated headers are collected for that build.
 """
 
 import inspect
+import json
 import sys
 import tempfile
 import unittest
@@ -18,6 +19,14 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from commands import globals as g  # noqa: E402
 from commands import setup as cli_setup  # noqa: E402
+from raisin_ota import runtime_prefix  # noqa: E402
+
+ARCHIVE_METADATA = json.dumps({
+    "source": "archive",
+    "archiveName": "raisin-robot-nightly",
+    "archiveVersion": "1.0.351",
+    "archiveId": "a1",
+})
 
 
 class TestSetupDeploy(unittest.TestCase):
@@ -73,6 +82,37 @@ class TestSetupDeploy(unittest.TestCase):
         cli_setup.deploy_install_packages()
 
         self.assertTrue((self.root / "install" / "lib" / "libgui.so").exists())
+
+    def manifest_state(self):
+        manifest = self.root / "install" / runtime_prefix.RELEASE_MANIFEST
+        return json.loads(manifest.read_text(encoding="utf-8"))["state"]
+
+    def test_a_src_repo_the_archive_does_not_deliver_marks_a_source_overlay(self):
+        self.an_installed_package("raisin", {"ota-install.json": ARCHIVE_METADATA})
+        self.a_src_checkout("my_plugin")
+
+        cli_setup.deploy_install_packages()
+
+        self.assertEqual(self.manifest_state(), "source_overlay")
+
+    def test_a_src_checkout_of_an_ignored_repo_leaves_the_archive_state(self):
+        self.an_installed_package("raisin", {"ota-install.json": ARCHIVE_METADATA})
+        self.a_src_checkout("my_plugin")
+        self.ignored = {"my_plugin"}
+
+        cli_setup.deploy_install_packages()
+
+        self.assertEqual(self.manifest_state(), "archive")
+
+    def test_a_src_link_ignored_by_one_of_its_names_still_marks_a_source_overlay(self):
+        self.an_installed_package("raisin", {"ota-install.json": ARCHIVE_METADATA})
+        self.a_src_checkout("my_plugin")
+        self.ignored = {"some_alias"}
+
+        with patch.object(cli_setup, "get_repo_name_from_path", return_value="some_alias"):
+            cli_setup.deploy_install_packages()
+
+        self.assertEqual(self.manifest_state(), "source_overlay")
 
     def test_generated_headers_of_a_deployed_package_are_collected(self):
         self.an_installed_package(
