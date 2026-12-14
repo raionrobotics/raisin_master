@@ -1297,7 +1297,8 @@ def cpp_bytes_literal(text):
         if len(piece) >= 1000:
             pieces.append(piece)
             piece = ""
-    pieces.append(piece)
+    if piece or not pieces:
+        pieces.append(piece)
     return "\n      ".join(f'"{piece}"' for piece in pieces)
 
 
