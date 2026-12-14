@@ -1319,12 +1319,12 @@ def message_definition(msg_file, project_name, msg_index):
 
     def own_lines(path, project):
         lines, nested = [], []
-        with open(path, "r") as definition_file:
+        with open(path, "r", encoding="utf-8") as definition_file:
             for raw in definition_file:
                 line = raw.split("#", 1)[0].strip()
                 if not line:
                     continue
-                parts = line.split(" ", 1)
+                parts = line.split(None, 1)
                 if len(parts) == 2 and "=" in parts[1]:
                     lines.append(line)
                     continue
@@ -1343,6 +1343,7 @@ def message_definition(msg_file, project_name, msg_index):
         seen.add(key)
         path = msg_index.get(key)
         if path is None:
+            print(f"[Warning] {msg_file}: definition of nested message {key[0]}/{key[1]} not found")
             sections[key] = ["(definition unavailable)"]
             continue
         lines, more = own_lines(path, key[0])
@@ -2447,7 +2448,9 @@ def setup(
         srv_files.extend(generated_srvs)
 
     # Handle .msg files
-    installed = Path(g.script_directory) / "install" / "messages"
+    # A cross build reads its own target's messages; a package build's install_dir was just
+    # emptied, so it reads the workspace install like a plain build.
+    installed = Path(g.script_directory) / (install_dir if cross else "install") / "messages"
     msg_index = {(p.parent.parent.name, p.stem): str(p) for p in installed.glob("*/msg/*.msg")}
     msg_index.update({(Path(f).parent.parent.name, Path(f).stem): f for f in msg_files})
     for msg_file in msg_files:
