@@ -1284,7 +1284,48 @@ def create_action_file(action_file, project_directory):
     )
 
 
-def create_message_file(msg_file, project_directory):
+def message_definition(msg_file, project_name, msg_index):
+    """
+    Return the message's definition followed by every message it nests, each line as the generator
+    reads it (comment cut at '#', whitespace collapsed), and the SHA-256 of that text.
+    """
+    def own_lines(path, project):
+        lines, nested = [], []
+        with open(path, "r") as definition_file:
+            for raw in definition_file:
+                line = " ".join(raw.split("#", 1)[0].split())
+                if not line:
+                    continue
+                lines.append(line)
+                parts = line.split(" ", 1)
+                if len(parts) == 2 and "=" not in parts[1]:
+                    _, base_type, subproject_path, found_type = transform_data_type(parts[0], project)
+                    if not found_type:
+                        if base_type == "Header":
+                            nested.append(("std_msgs", "Header"))
+                        else:
+                            nested.append((subproject_path.split("/", 1)[0] or project, base_type))
+        return lines, nested
+
+    text, todo = own_lines(msg_file, project_name)
+    sections, seen = {}, {(project_name, Path(msg_file).stem)}
+    while todo:
+        key = todo.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        if key not in msg_index:
+            raise RuntimeError(f"{msg_file}: nested message {key[0]}/{key[1]} not found")
+        lines, more = own_lines(msg_index[key], key[0])
+        sections[key] = lines
+        todo.extend(more)
+    for (project, name), lines in sorted(sections.items()):
+        text += ["=" * 80, f"MSG: {project}/{name}"] + lines
+    definition = "\n".join(text) + "\n"
+    return definition, hashlib.sha256(definition.encode("utf-8")).hexdigest()
+
+
+def create_message_file(msg_file, project_directory, msg_index):
     """
     Create a message file based on the template, replacing '@@MESSAGE_NAME@@' with the message file name.
     The file is saved in <g.script_directory>/include/<project_directory>/msg.
@@ -1311,6 +1352,9 @@ def create_message_file(msg_file, project_directory):
     class_name = message_name.replace("_", "")
     message_content = template_content.replace("@@MESSAGE_NAME@@", class_name)
     message_content = message_content.replace("@@PROJECT_NAME@@", project_name)
+    definition, definition_hash = message_definition(msg_file, project_name, msg_index)
+    message_content = message_content.replace("@@DEFINITION@@", json.dumps(definition, ensure_ascii=False))
+    message_content = message_content.replace("@@DEFINITION_HASH@@", definition_hash)
 
     # Read the message file and process its contents
     with open(msg_file, "r") as msg_file_content:
@@ -2372,8 +2416,9 @@ def setup(
         srv_files.extend(generated_srvs)
 
     # Handle .msg files
+    msg_index = {(Path(f).parent.parent.name, Path(f).stem): f for f in msg_files}
     for msg_file in msg_files:
-        create_message_file(msg_file, Path(msg_file).parent.parent)
+        create_message_file(msg_file, Path(msg_file).parent.parent, msg_index)
 
     # Handle .srv files
     for srv_file in srv_files:
