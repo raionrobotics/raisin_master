@@ -1284,27 +1284,54 @@ def create_action_file(action_file, project_directory):
     )
 
 
+def cpp_bytes_literal(text):
+    """
+    C++ string literal of the UTF-8 bytes of text: bytes outside printable ASCII as octal escapes, so
+    the compiler's source and execution charsets do not matter, in short adjacent pieces that every
+    compiler accepts.
+    """
+    pieces, piece = [], ""
+    for byte in text.encode("utf-8"):
+        char = chr(byte)
+        piece += char if 32 <= byte < 127 and char not in '"\\?' else f"\\{byte:03o}"
+        if len(piece) >= 1000:
+            pieces.append(piece)
+            piece = ""
+    pieces.append(piece)
+    return "\n      ".join(f'"{piece}"' for piece in pieces)
+
+
 def message_definition(msg_file, project_name, msg_index):
     """
-    Return the message's definition followed by every message it nests, each line as the generator
-    reads it (comment cut at '#', whitespace collapsed), and the SHA-256 of that text.
+    Return the message's definition followed by every message it nests, and the SHA-256 of that text.
+    Lines are cut at '#' and stripped as the generator reads them; field lines also have their
+    whitespace collapsed, constant lines keep their value as written. A nested message found neither
+    among the generated nor the installed messages reads "(definition unavailable)".
     """
+    def nested_of(data_type, project):
+        if data_type == "Header":
+            return ("std_msgs", "Header")
+        base = re.sub(r"\[[^\]]*\]$", "", data_type)
+        if base in TYPE_MAPPING or base.split("<", 1)[0] in ("string", "wstring"):
+            return None
+        package, _, name = base.rpartition("/")
+        return (package.split("/", 1)[0] or project, name)
+
     def own_lines(path, project):
         lines, nested = [], []
         with open(path, "r") as definition_file:
             for raw in definition_file:
-                line = " ".join(raw.split("#", 1)[0].split())
+                line = raw.split("#", 1)[0].strip()
                 if not line:
                     continue
-                lines.append(line)
                 parts = line.split(" ", 1)
-                if len(parts) == 2 and "=" not in parts[1]:
-                    _, base_type, subproject_path, found_type = transform_data_type(parts[0], project)
-                    if not found_type:
-                        if base_type == "Header":
-                            nested.append(("std_msgs", "Header"))
-                        else:
-                            nested.append((subproject_path.split("/", 1)[0] or project, base_type))
+                if len(parts) == 2 and "=" in parts[1]:
+                    lines.append(line)
+                    continue
+                lines.append(" ".join(line.split()))
+                found = nested_of(parts[0], project)
+                if found:
+                    nested.append(found)
         return lines, nested
 
     text, todo = own_lines(msg_file, project_name)
@@ -1314,9 +1341,11 @@ def message_definition(msg_file, project_name, msg_index):
         if key in seen:
             continue
         seen.add(key)
-        if key not in msg_index:
-            raise RuntimeError(f"{msg_file}: nested message {key[0]}/{key[1]} not found")
-        lines, more = own_lines(msg_index[key], key[0])
+        path = msg_index.get(key)
+        if path is None:
+            sections[key] = ["(definition unavailable)"]
+            continue
+        lines, more = own_lines(path, key[0])
         sections[key] = lines
         todo.extend(more)
     for (project, name), lines in sorted(sections.items()):
@@ -1352,9 +1381,6 @@ def create_message_file(msg_file, project_directory, msg_index):
     class_name = message_name.replace("_", "")
     message_content = template_content.replace("@@MESSAGE_NAME@@", class_name)
     message_content = message_content.replace("@@PROJECT_NAME@@", project_name)
-    definition, definition_hash = message_definition(msg_file, project_name, msg_index)
-    message_content = message_content.replace("@@DEFINITION@@", json.dumps(definition, ensure_ascii=False))
-    message_content = message_content.replace("@@DEFINITION_HASH@@", definition_hash)
 
     # Read the message file and process its contents
     with open(msg_file, "r") as msg_file_content:
@@ -1492,6 +1518,11 @@ def create_message_file(msg_file, project_directory, msg_index):
     ).lower()
     snake_str = snake_str.replace("__", "_")
     output_path = os.path.join(include_project_msg_dir, f"{snake_str}.hpp")
+
+    # Last, so that "@@" inside a definition is never taken for a placeholder.
+    definition, definition_hash = message_definition(msg_file, project_name, msg_index)
+    message_content = message_content.replace("@@DEFINITION_HASH@@", definition_hash)
+    message_content = message_content.replace("@@DEFINITION@@", cpp_bytes_literal(definition))
 
     with open(output_path, "w") as output_file:
         output_file.write(message_content)
@@ -2416,7 +2447,9 @@ def setup(
         srv_files.extend(generated_srvs)
 
     # Handle .msg files
-    msg_index = {(Path(f).parent.parent.name, Path(f).stem): f for f in msg_files}
+    installed = Path(g.script_directory) / "install" / "messages"
+    msg_index = {(p.parent.parent.name, p.stem): str(p) for p in installed.glob("*/msg/*.msg")}
+    msg_index.update({(Path(f).parent.parent.name, Path(f).stem): f for f in msg_files})
     for msg_file in msg_files:
         create_message_file(msg_file, Path(msg_file).parent.parent, msg_index)
 
