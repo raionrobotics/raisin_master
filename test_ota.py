@@ -2933,6 +2933,36 @@ class TestResumableDownload(unittest.TestCase):
         self.assertFalse(self.dest.exists())
         self.assertEqual(self.part.read_bytes(), self.BODY[:8])
 
+    def test_short_robot_body_retries_from_saved_bytes_and_verifies_hash(self):
+        def interrupted():
+            yield self.BODY[:8]
+            raise requests.exceptions.ChunkedEncodingError("incomplete read")
+
+        first = self._resp(self.BODY)
+        first.iter_content.return_value = interrupted()
+        end = len(self.BODY) - 1
+        rest = self._resp(
+            self.BODY[8:], status=206,
+            extra_headers={"Content-Range": f"bytes 8-{end}/{end + 1}"},
+        )
+        with (
+            patch("raisin_ota.client.requests.get", side_effect=[first, rest]) as get,
+            patch("raisin_ota.client.time.sleep") as wait,
+        ):
+            result = ota._download_to_path(
+                "https://ota.example.com/x", self.dest, robot_package=True,
+                headers={"X-Install-Session-Id": "one"},
+            )
+
+        self.assertEqual(result, (True, None))
+        wait.assert_called_once()
+        headers = get.call_args.kwargs["headers"]
+        self.assertEqual(headers["Range"], "bytes=8-")
+        self.assertEqual(headers["If-Range"], f'"{self.digest}"')
+        self.assertEqual(headers["X-Install-Session-Id"], "one")
+        self.assertEqual(self.dest.read_bytes(), self.BODY)
+        self.assertFalse(self.part.exists())
+
     def test_a_partial_that_is_already_whole_restarts_instead_of_sticking(self):
         """A crash between the digest check and the rename leaves a full `.part`.
 

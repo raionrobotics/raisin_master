@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 import requests as _requests
 from requests import ConnectionError, HTTPError, RequestException, Timeout
+from requests.exceptions import ChunkedEncodingError
 
 
 def validate_url(url):
