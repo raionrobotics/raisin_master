@@ -1,4 +1,5 @@
 import hashlib
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -66,3 +67,63 @@ def test_generated_header_returns_the_definition_bytes(messages, monkeypatch):
     printed = subprocess.run([str(root / "print")], capture_output=True, check=True).stdout
     assert printed == definition.encode("utf-8")
     assert f'return "{digest}";' in header
+
+
+@pytest.fixture
+def every_kind(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup_commands.g, "script_directory", str(Path(__file__).parent))
+    monkeypatch.setattr(setup_commands.g, "generated_dir", str(tmp_path / "generated"))
+    write(tmp_path, "shapes", "Point", "float64 x\n")
+    write(tmp_path, "other", "Pose", "float64 yaw\n")
+    write(tmp_path, "std_msgs", "Header", "uint32 seq\n")
+    write(tmp_path, "shapes", "Header", "uint8 own\n")
+    kinds = write(
+        tmp_path, "shapes", "Kinds",
+        "std_msgs/Header header\n"
+        "Header local_header\n"
+        "bool flag\n"
+        "int8 a\nuint8 b\nint16 c\nuint16 d\nint32 e\nuint32 f\nint64 g\nuint64 h\n"
+        "float32 i\nfloat64 j  # metres\n"
+        "string name\n"
+        "string<=8 short_name\n"
+        "int32 LIMIT=7\n"
+        "string TAG = \"x\"\n"
+        "int32 count 3\n"
+        "float64[3] triple\n"
+        "uint8[] bytes\n"
+        "Point point\n"
+        "Point[2] corners\n"
+        "Point[] path\n"
+        "other/Pose pose\n"
+        "other/Pose[] poses\n",
+    )
+    index = {(p.parent.parent.name, p.stem): str(p) for p in tmp_path.glob("*/msg/*.msg")}
+    return tmp_path, kinds, index
+
+
+def test_definition_fields_match_generated_members(every_kind):
+    root, kinds, index = every_kind
+    definition, _ = setup_commands.message_definition(str(kinds), "shapes", index)
+
+    setup_commands.create_message_file(str(kinds), kinds.parent.parent, index)
+
+    header = next((root / "generated").rglob("kinds.hpp")).read_text()
+    members = re.findall(r"using _(\w+)_type = (.+?);", header)
+    own = definition.split("=" * 80, 1)[0].splitlines()
+    fields = [line.split()[:2] for line in own if "=" not in line.split(None, 1)[1]]
+    expected_cpp = {
+        "std_msgs/Header": "std_msgs::msg::Header", "Header": "shapes::msg::Header", "bool": "bool",
+        "int8": "int8_t", "uint8": "uint8_t", "int16": "int16_t", "uint16": "uint16_t",
+        "int32": "int32_t", "uint32": "uint32_t", "int64": "int64_t", "uint64": "uint64_t",
+        "float32": "float", "float64": "double",
+        "string": "std::string", "string<=8": "std::string",
+        "float64[3]": "std::array<double, 3>", "uint8[]": "std::vector<uint8_t>",
+        "Point": "shapes::msg::Point", "Point[2]": "std::array<shapes::msg::Point, 2>",
+        "Point[]": "std::vector<shapes::msg::Point>",
+        "other/Pose": "other::msg::Pose", "other/Pose[]": "std::vector<other::msg::Pose>",
+    }
+
+    assert [name for name, _ in members] == [name for _, name in fields]
+    assert [cpp for _, cpp in members] == [expected_cpp[kind] for kind, _ in fields]
+    used = {f"{package}/{name}" for package, name in re.findall(r"(\w+)::msg::(\w+)", header)}
+    assert set(re.findall(r"^MSG: (\S+)$", definition, re.M)) == used - {"shapes/Kinds"}

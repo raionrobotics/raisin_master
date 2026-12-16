@@ -1310,8 +1310,6 @@ def message_definition(msg_file, project_name, msg_index):
     among the generated nor the installed messages reads "(definition unavailable)".
     """
     def nested_of(data_type, project):
-        if data_type == "Header":
-            return ("std_msgs", "Header")
         base = re.sub(r"\[[^\]]*\]$", "", data_type)
         if base in TYPE_MAPPING or base.split("<", 1)[0] in ("string", "wstring"):
             return None
