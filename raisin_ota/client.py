@@ -12,7 +12,9 @@ All operations fail gracefully — OTA is supplementary, never blocks existing f
 
 import base64
 import errno
+from email.utils import parsedate_to_datetime
 import json
+import math
 import os
 import random
 import re
@@ -1010,10 +1012,19 @@ def _retry_after_seconds(response) -> Optional[float]:
     """
     raw = getattr(response, "headers", {}) or {}
     value = raw.get("Retry-After")
-    try:
-        return float(str(value).strip())
-    except (TypeError, ValueError):
+    if not isinstance(value, (str, int, float)):
         return None
+    try:
+        seconds = float(str(value).strip())
+    except (TypeError, ValueError):
+        try:
+            when = parsedate_to_datetime(str(value))
+            if when.tzinfo is None:
+                return None
+            return max(0.0, when.timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 def flush_install_events() -> FlushResult:
@@ -1852,9 +1863,9 @@ def fetch_robot_desired_state() -> RobotCallResult:
             # endpoint. Both mean "no opinion", not "install nothing" — and
             # neither is a reason to stop asking.
             return RobotCallResult(status=404, detail="no desired state for this node")
-        if resp.status_code == 429:
+        if resp.status_code in (429, 503):
             return RobotCallResult(
-                status=429,
+                status=resp.status_code,
                 throttled=True,
                 retry_after=_retry_after_seconds(resp),
                 detail="throttled by the OTA server",
@@ -2428,6 +2439,8 @@ def is_retryable_error_code(error_code: str) -> bool:
 _BACKOFF_BASE_SECONDS = 1.0
 _BACKOFF_MAX_SECONDS = 30.0
 _MAX_DOWNLOAD_ATTEMPTS = 4
+_ROBOT_BUSY_ATTEMPTS = 7
+_ROBOT_RETRY_WAIT_SECONDS = 120.0
 
 # Partial downloads live beside the target under this suffix, never at the
 # final path — the installer must never see a half-written archive.
@@ -2658,6 +2671,7 @@ def _download_to_path(
     max_attempts: int = _MAX_DOWNLOAD_ATTEMPTS,
     timeout: int = 60,
     require_content_hash: bool = False,
+    robot_package: bool = False,
 ) -> tuple:
     """Download to `download_path` with resume, verification and bounded retry.
 
@@ -2667,6 +2681,7 @@ def _download_to_path(
     part_path = download_path.with_name(download_path.name + _PART_SUFFIX)
     context = f" for '{error_context}'" if error_context else ""
     error_code = ERROR_UNKNOWN
+    wait_left = _ROBOT_RETRY_WAIT_SECONDS
 
     for attempt in range(max_attempts):
         try:
@@ -2684,13 +2699,29 @@ def _download_to_path(
             error_code = classify_download_error(e)
             print(f"⚠️ OTA download failed{context} [{error_code}]: {e}")
 
-            if not is_retryable_error_code(error_code):
-                break
             if attempt == max_attempts - 1:
                 break
-
-            window = min(_BACKOFF_BASE_SECONDS * (2**attempt), _BACKOFF_MAX_SECONDS)
-            delay = random.uniform(window / 2, window)
+            response = getattr(e, "response", None)
+            if (robot_package and isinstance(e, requests.HTTPError)
+                    and getattr(response, "status_code", None) in (429, 503)):
+                # Give other robots time to finish. Never shorten a server wait
+                # to fit the remaining budget, or retry the whole archive.
+                floor = max(_retry_after_seconds(response) or 0,
+                            min(4.0 * 2**attempt, _BACKOFF_MAX_SECONDS))
+                if floor > wait_left:
+                    break
+                delay = random.uniform(floor, min(floor * 1.15, wait_left))
+            else:
+                if not is_retryable_error_code(error_code):
+                    break
+                if robot_package and attempt + 1 >= _MAX_DOWNLOAD_ATTEMPTS:
+                    break
+                window = min(_BACKOFF_BASE_SECONDS * (2**attempt), _BACKOFF_MAX_SECONDS)
+                delay = random.uniform(window / 2, window)
+            if robot_package:
+                if delay > wait_left:
+                    break
+                wait_left -= delay
             print(f"   retrying in {delay:.1f}s ({attempt + 2}/{max_attempts})")
             time.sleep(delay)
 
@@ -2737,6 +2768,8 @@ def _stream_robot_package_download(
         headers=headers,
         params=params,
         error_context=package_name,
+        max_attempts=_ROBOT_BUSY_ATTEMPTS,
+        robot_package=True,
     )
 
 
