@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from requests import Response
+from requests.exceptions import ChunkedEncodingError
 from raisin_ota import client
 
 
@@ -60,6 +61,24 @@ class DownloadBackoffTests(unittest.TestCase):
             self.assertEqual(self.download([refusal(status, "4")])[2], [])
         self.assertEqual(self.download([refusal(429, "4")], robot=False)[2], [])
         self.assertEqual(self.download([refusal(502)] * 4)[1].call_count, 4)
+
+    def test_repeated_body_interruptions_use_the_network_budget(self):
+        short = ChunkedEncodingError("short body")
+        result, send, waits = self.download([short] * 7)
+        self.assertEqual(result, (False, "network"))
+        self.assertEqual(send.call_count, 4)
+        self.assertEqual(len(waits), 3)
+
+    def test_unclassified_request_failure_still_stops_immediately(self):
+        result, send, waits = self.download([client.requests.RequestException()])
+        self.assertEqual(result, (False, "unknown"))
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(waits, [])
+
+    def test_short_body_policy_is_scoped_to_robot_packages(self):
+        result, _, waits = self.download([ChunkedEncodingError("short body")], robot=False)
+        self.assertEqual(result, (False, "unknown"))
+        self.assertEqual(waits, [])
 
     def test_desired_state_preserves_busy_hint(self):
         with patch.object(client, "_robot_auth_headers", return_value={"X-Robot-Node": "primary"}), \

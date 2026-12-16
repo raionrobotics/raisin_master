@@ -2696,7 +2696,13 @@ def _download_to_path(
             ContentHashMismatch,
             ContentHashMissing,
         ) as e:
-            error_code = classify_download_error(e)
+            # iter_content can raise before we reach the short-body length
+            # check, even on a fixed-length response. Use the same bounded
+            # network retry and the partial file already saved by the robot.
+            if robot_package and isinstance(e, requests.ChunkedEncodingError):
+                error_code = ERROR_NETWORK
+            else:
+                error_code = classify_download_error(e)
             print(f"⚠️ OTA download failed{context} [{error_code}]: {e}")
 
             if attempt == max_attempts - 1:
