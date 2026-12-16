@@ -380,10 +380,10 @@ def create_service_file(srv_file, project_directory, msg_index):
     service_name = os.path.basename(srv_file).replace(".srv", "")
 
     # Read the service file and split it into request and response parts
-    with open(srv_file, "r") as srv_file_content:
+    with open(srv_file, "r", encoding="utf-8") as srv_file_content:
         srv_content = srv_file_content.read()
 
-    with open(srv_file, "r") as srv_file_content:
+    with open(srv_file, "r", encoding="utf-8") as srv_file_content:
         lines = srv_file_content.readlines()
 
     # Split the content into request and response sections
@@ -445,12 +445,11 @@ def create_service_file(srv_file, project_directory, msg_index):
     # Replace placeholders in the template
     class_name = service_name.replace("_", "")
     service_content = template_content.replace("@@SERVICE_NAME@@", class_name)
-    for part, content in (("REQUEST", request_content), ("RESPONSE", response_content)):
-        definition, definition_hash = definition_text(
-            content.splitlines(), f"{srv_file} ({part.lower()})", project_name, set(), msg_index)
-        service_content = service_content.replace(f"@@{part}_DEFINITION_HASH@@", definition_hash)
-        service_content = service_content.replace(
-            f"@@{part}_DEFINITION@@", cpp_bytes_literal(definition))
+    definitions = {
+        part: definition_text(
+            content.split("\n"), f"{srv_file} ({part.lower()})", project_name, set(), msg_index)
+        for part, content in (("REQUEST", request_content), ("RESPONSE", response_content))
+    }
     service_content = service_content.replace("@@INCLUDE_PATH@@", "\n".join(includes))
     service_content = service_content.replace(
         "@@REQUEST_INCLUDES@@", "\n".join(request_includes)
@@ -538,6 +537,11 @@ def create_service_file(srv_file, project_directory, msg_index):
     ).lower()
     snake_str = snake_str.replace("__", "_")
     output_path = os.path.join(include_project_srv_dir, f"{snake_str}.hpp")
+
+    for part, (definition, definition_hash) in definitions.items():
+        service_content = service_content.replace(f"@@{part}_DEFINITION_HASH@@", definition_hash)
+        service_content = service_content.replace(
+            f"@@{part}_DEFINITION@@", cpp_bytes_literal(definition))
 
     with open(output_path, "w") as output_file:
         output_file.write(service_content)
@@ -1317,7 +1321,7 @@ def message_definition(msg_file, project_name, msg_index):
     Return the message's definition and its hash, as definition_text() makes them.
     """
     with open(msg_file, "r", encoding="utf-8") as definition_file:
-        return definition_text(definition_file.read().splitlines(), msg_file, project_name,
+        return definition_text(definition_file.read().split("\n"), msg_file, project_name,
             {(project_name, Path(msg_file).stem)}, msg_index)
 
 
@@ -1365,9 +1369,11 @@ def definition_text(source_lines, label, project_name, seen, msg_index):
         seen.add(key)
         path = msg_index.get(key)
         if path is None:
-            raise RuntimeError(f"{label}: definition of nested message {key[0]}/{key[1]} not found")
+            raise RuntimeError(
+                f"{label}: no {key[0]}/msg/{key[1]}.msg among install/messages and this build's "
+                f"messages; build or install package {key[0]} first, or fix the field type")
         with open(path, "r", encoding="utf-8") as definition_file:
-            lines, more = own_lines(definition_file.read().splitlines(), path, key[0])
+            lines, more = own_lines(definition_file.read().split("\n"), path, key[0])
         sections[key] = lines
         todo.extend(more)
     for (project, name), lines in sorted(sections.items()):

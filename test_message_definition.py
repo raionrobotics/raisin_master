@@ -49,7 +49,7 @@ def test_missing_nested_definition_fails_generation(messages):
     root, _, index = messages
     broken = write(root, "shapes", "Broken", "gone/Missing m\n")
 
-    with pytest.raises(RuntimeError, match="gone/Missing not found"):
+    with pytest.raises(RuntimeError, match="no gone/msg/Missing.msg"):
         setup_commands.message_definition(str(broken), "shapes", index)
 
 
@@ -72,6 +72,20 @@ def test_service_parts_carry_their_own_definition_hash(messages, monkeypatch):
     assert request == request_again == expected
     assert response != response_changed
     assert request != response
+
+
+def test_service_definition_keeps_placeholder_text(messages, monkeypatch):
+    root, _, index = messages
+    monkeypatch.setattr(setup_commands.g, "script_directory", str(Path(__file__).parent))
+    monkeypatch.setattr(setup_commands.g, "generated_dir", str(root / "generated"))
+    srv = root / "shapes" / "srv" / "Tag.srv"
+    srv.parent.mkdir(parents=True)
+    srv.write_text('string NOTE="@@INCLUDE_PATH@@"\n---\nbool ok\n', encoding="utf-8")
+    setup_commands.create_service_file(str(srv), srv.parent.parent, index)
+    header = next((root / "generated").rglob("tag.hpp")).read_text()
+    definition, _ = setup_commands.definition_text(
+        ['string NOTE="@@INCLUDE_PATH@@"', ""], "x", "shapes", set(), index)
+    assert setup_commands.cpp_bytes_literal(definition) in header
 
 
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")
