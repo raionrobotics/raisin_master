@@ -27,14 +27,13 @@ def messages(tmp_path):
         "Point[] path\n"
         "other/Header h\n"
         "string<=8 name\n"
-        'string TAG="@@MEMBERS@@  é"\n'
-        "gone/Missing m\n",
+        'string TAG="@@MEMBERS@@  é"\n',
     )
     index = {(p.parent.parent.name, p.stem): str(p) for p in tmp_path.glob("*/msg/*.msg")}
     return tmp_path, shape, index
 
 
-def test_definition_appends_each_nested_message_once(messages, capsys):
+def test_definition_appends_each_nested_message_once(messages):
     _, shape, index = messages
     definition, digest = setup_commands.message_definition(str(shape), "shapes", index)
 
@@ -42,9 +41,37 @@ def test_definition_appends_each_nested_message_once(messages, capsys):
     assert definition.count("MSG: shapes/Point\nfloat64 x\n") == 1
     assert "MSG: other/Header\nint32 seq\n" in definition
     assert 'string TAG="@@MEMBERS@@  é"' in definition
-    assert "MSG: gone/Missing\n(definition unavailable)\n" in definition
-    assert "gone/Missing not found" in capsys.readouterr().out
-    assert digest == hashlib.sha256(definition.encode("utf-8")).hexdigest()
+    hashed = f"raisin serialization {setup_commands.SERIALIZATION_FORMAT}\n{definition}"
+    assert digest == hashlib.sha256(hashed.encode("utf-8")).hexdigest()
+
+
+def test_missing_nested_definition_fails_generation(messages):
+    root, _, index = messages
+    broken = write(root, "shapes", "Broken", "gone/Missing m\n")
+
+    with pytest.raises(RuntimeError, match="gone/Missing not found"):
+        setup_commands.message_definition(str(broken), "shapes", index)
+
+
+def test_service_parts_carry_their_own_definition_hash(messages, monkeypatch):
+    root, _, index = messages
+    monkeypatch.setattr(setup_commands.g, "script_directory", str(Path(__file__).parent))
+    monkeypatch.setattr(setup_commands.g, "generated_dir", str(root / "generated"))
+    srv = root / "shapes" / "srv" / "Measure.srv"
+    srv.parent.mkdir(parents=True)
+
+    def hashes(response):
+        srv.write_text(f"Point target\n---\n{response}\n", encoding="utf-8")
+        setup_commands.create_service_file(str(srv), srv.parent.parent, index)
+        header = next((root / "generated").rglob("measure.hpp")).read_text()
+        return re.findall(r'getDefinitionHash\(\) \{\s*return "([0-9a-f]{64})";', header)
+
+    request, response = hashes("float64 length")
+    request_again, response_changed = hashes("float32 length")
+    _, expected = setup_commands.definition_text(["Point target"], "x", "shapes", set(), index)
+    assert request == request_again == expected
+    assert response != response_changed
+    assert request != response
 
 
 @pytest.mark.skipif(shutil.which("g++") is None, reason="needs g++")

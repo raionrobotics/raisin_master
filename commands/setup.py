@@ -350,13 +350,14 @@ def stage_own_generated_headers(generated_dir, definitions, own_source, staging_
             shutil.copy2(entry, staging_include / entry.name)
 
 
-def create_service_file(srv_file, project_directory):
+def create_service_file(srv_file, project_directory, msg_index):
     """
     Create a service file based on the template, replacing the appropriate placeholders.
     The file is saved in <g.script_directory>/include/<project_directory>/srv.
 
     :param srv_file: Path to the .srv file
     :param project_directory: Path to the project directory
+    :param msg_index: (package, message name) to .msg path, for the nested definitions
     """
     template_path = os.path.join(g.script_directory, "templates", "ServiceTemplate.hpp")
 
@@ -444,6 +445,12 @@ def create_service_file(srv_file, project_directory):
     # Replace placeholders in the template
     class_name = service_name.replace("_", "")
     service_content = template_content.replace("@@SERVICE_NAME@@", class_name)
+    for part, content in (("REQUEST", request_content), ("RESPONSE", response_content)):
+        definition, definition_hash = definition_text(
+            content.splitlines(), f"{srv_file} ({part.lower()})", project_name, set(), msg_index)
+        service_content = service_content.replace(f"@@{part}_DEFINITION_HASH@@", definition_hash)
+        service_content = service_content.replace(
+            f"@@{part}_DEFINITION@@", cpp_bytes_literal(definition))
     service_content = service_content.replace("@@INCLUDE_PATH@@", "\n".join(includes))
     service_content = service_content.replace(
         "@@REQUEST_INCLUDES@@", "\n".join(request_includes)
@@ -1302,14 +1309,26 @@ def cpp_bytes_literal(text):
     return "\n      ".join(f'"{piece}"' for piece in pieces)
 
 
+SERIALIZATION_FORMAT = 1
+
+
 def message_definition(msg_file, project_name, msg_index):
     """
-    Return the message's definition followed by every message it nests, and the SHA-256 of that text.
+    Return the message's definition and its hash, as definition_text() makes them.
+    """
+    with open(msg_file, "r", encoding="utf-8") as definition_file:
+        return definition_text(definition_file.read().splitlines(), msg_file, project_name,
+            {(project_name, Path(msg_file).stem)}, msg_index)
+
+
+def definition_text(source_lines, label, project_name, seen, msg_index):
+    """
+    Return the definition read from source_lines followed by every message it nests, and the SHA-256
+    of the serialization format line and that text.
     Lines are cut at '#' and stripped as the generator reads them; field lines also have their
     whitespace collapsed, constant lines keep their value as written, and lines the generator makes no
     member of are left out. A bare Header is the package's own Header, as the generator types it.
-    A nested message found neither among the generated nor the installed messages reads
-    "(definition unavailable)".
+    A nested message found neither among the generated nor the installed messages fails generation.
     """
     def nested_of(data_type, project):
         base = re.sub(r"\[[^\]]*\]$", "", data_type)
@@ -1318,28 +1337,27 @@ def message_definition(msg_file, project_name, msg_index):
         package, _, name = base.rpartition("/")
         return (package.split("/", 1)[0] or project, name)
 
-    def own_lines(path, project):
+    def own_lines(raw_lines, where, project):
         lines, nested = [], []
-        with open(path, "r", encoding="utf-8") as definition_file:
-            for raw in definition_file:
-                line = raw.split("#", 1)[0].strip()
-                if not line:
-                    continue
-                parts = line.split(None, 1)
-                if len(parts) == 2 and "=" in parts[1]:
-                    lines.append(line)
-                    continue
-                if len(line.split()) > 3:
-                    print(f"[Warning] {path}: '{line}' is not a member of the generated message")
-                    continue
-                lines.append(" ".join(line.split()))
-                found = nested_of(parts[0], project)
-                if found:
-                    nested.append(found)
+        for raw in raw_lines:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) == 2 and "=" in parts[1]:
+                lines.append(line)
+                continue
+            if len(line.split()) > 3:
+                print(f"[Warning] {where}: '{line}' is not a member of the generated message")
+                continue
+            lines.append(" ".join(line.split()))
+            found = nested_of(parts[0], project)
+            if found:
+                nested.append(found)
         return lines, nested
 
-    text, todo = own_lines(msg_file, project_name)
-    sections, seen = {}, {(project_name, Path(msg_file).stem)}
+    text, todo = own_lines(source_lines, label, project_name)
+    sections, seen = {}, set(seen)
     while todo:
         key = todo.pop()
         if key in seen:
@@ -1347,16 +1365,16 @@ def message_definition(msg_file, project_name, msg_index):
         seen.add(key)
         path = msg_index.get(key)
         if path is None:
-            print(f"[Warning] {msg_file}: definition of nested message {key[0]}/{key[1]} not found")
-            sections[key] = ["(definition unavailable)"]
-            continue
-        lines, more = own_lines(path, key[0])
+            raise RuntimeError(f"{label}: definition of nested message {key[0]}/{key[1]} not found")
+        with open(path, "r", encoding="utf-8") as definition_file:
+            lines, more = own_lines(definition_file.read().splitlines(), path, key[0])
         sections[key] = lines
         todo.extend(more)
     for (project, name), lines in sorted(sections.items()):
         text += ["=" * 80, f"MSG: {project}/{name}"] + lines
     definition = "\n".join(text) + "\n"
-    return definition, hashlib.sha256(definition.encode("utf-8")).hexdigest()
+    hashed = f"raisin serialization {SERIALIZATION_FORMAT}\n{definition}"
+    return definition, hashlib.sha256(hashed.encode("utf-8")).hexdigest()
 
 
 def create_message_file(msg_file, project_directory, msg_index):
@@ -2462,7 +2480,7 @@ def setup(
 
     # Handle .srv files
     for srv_file in srv_files:
-        create_service_file(srv_file, Path(srv_file).parent.parent)
+        create_service_file(srv_file, Path(srv_file).parent.parent, msg_index)
 
     # Every interface above has a header to build against. The install carries the definitions
     # of the interface packages it defines: in a package publish those under its own source (an

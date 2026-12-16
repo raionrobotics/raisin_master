@@ -62,7 +62,7 @@ inline static const char* getDefinition() {
   return @@DEFINITION@@;
 }
 
-/** SHA-256 of getDefinition(), hex. */
+/** SHA-256 of the serialization format line and getDefinition(), hex. */
 inline static const char* getDefinitionHash() {
   return "@@DEFINITION_HASH@@";
 }
