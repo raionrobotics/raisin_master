@@ -1863,7 +1863,7 @@ def fetch_robot_desired_state() -> RobotCallResult:
             # endpoint. Both mean "no opinion", not "install nothing" — and
             # neither is a reason to stop asking.
             return RobotCallResult(status=404, detail="no desired state for this node")
-        if resp.status_code in (429, 503):
+        if resp.status_code in (429, 502, 503, 504):
             return RobotCallResult(
                 status=resp.status_code,
                 throttled=True,

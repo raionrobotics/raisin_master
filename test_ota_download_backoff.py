@@ -64,7 +64,9 @@ class DownloadBackoffTests(unittest.TestCase):
     def test_desired_state_preserves_busy_hint(self):
         with patch.object(client, "_robot_auth_headers", return_value={"X-Robot-Node": "primary"}), \
                 patch.object(client, "get_ota_endpoint", return_value="http://127.0.0.1/api"), \
-                patch.object(client.requests, "get", return_value=refusal(503, "6").response):
-            result = client.fetch_robot_desired_state()
-        self.assertTrue(result.throttled)
-        self.assertEqual((result.status, result.retry_after), (503, 6))
+                patch.object(client.requests, "get") as get:
+            for status in (429, 502, 503, 504):
+                get.return_value = refusal(status, "6").response
+                result = client.fetch_robot_desired_state()
+                self.assertTrue(result.throttled)
+                self.assertEqual((result.status, result.retry_after), (status, 6))
