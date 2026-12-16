@@ -89,6 +89,10 @@ def every_kind(tmp_path, monkeypatch):
         "int32 LIMIT=7\n"
         "string TAG = \"x\"\n"
         "int32 count 3\n"
+        "float64 maxSpeed\n"
+        "string quoted \"a b\"\n"
+        "int32[<=4] few\n"
+        "wstring wide\n"
         "float64[3] triple\n"
         "uint8[] bytes\n"
         "Point point\n"
@@ -116,14 +120,17 @@ def test_definition_fields_match_generated_members(every_kind):
         "int8": "int8_t", "uint8": "uint8_t", "int16": "int16_t", "uint16": "uint16_t",
         "int32": "int32_t", "uint32": "uint32_t", "int64": "int64_t", "uint64": "uint64_t",
         "float32": "float", "float64": "double",
-        "string": "std::string", "string<=8": "std::string",
+        "string": "std::string", "string<=8": "std::string", "wstring": "std::u16string",
+        "int32[<=4]": "std::vector<int32_t>",
         "float64[3]": "std::array<double, 3>", "uint8[]": "std::vector<uint8_t>",
         "Point": "shapes::msg::Point", "Point[2]": "std::array<shapes::msg::Point, 2>",
         "Point[]": "std::vector<shapes::msg::Point>",
         "other/Pose": "other::msg::Pose", "other/Pose[]": "std::vector<other::msg::Pose>",
     }
 
-    assert [name for name, _ in members] == [name for _, name in fields]
+    cpp_name = {"maxSpeed": "max_speed"}
+    assert [name for name, _ in members] == [cpp_name.get(name, name) for _, name in fields]
+    assert "string quoted" not in definition
     assert [cpp for _, cpp in members] == [expected_cpp[kind] for kind, _ in fields]
     used = {f"{package}/{name}" for package, name in re.findall(r"(\w+)::msg::(\w+)", header)}
     assert set(re.findall(r"^MSG: (\S+)$", definition, re.M)) == used - {"shapes/Kinds"}

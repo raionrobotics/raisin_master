@@ -1306,8 +1306,10 @@ def message_definition(msg_file, project_name, msg_index):
     """
     Return the message's definition followed by every message it nests, and the SHA-256 of that text.
     Lines are cut at '#' and stripped as the generator reads them; field lines also have their
-    whitespace collapsed, constant lines keep their value as written. A nested message found neither
-    among the generated nor the installed messages reads "(definition unavailable)".
+    whitespace collapsed, constant lines keep their value as written, and lines the generator makes no
+    member of are left out. A bare Header is the package's own Header, as the generator types it.
+    A nested message found neither among the generated nor the installed messages reads
+    "(definition unavailable)".
     """
     def nested_of(data_type, project):
         base = re.sub(r"\[[^\]]*\]$", "", data_type)
@@ -1326,6 +1328,9 @@ def message_definition(msg_file, project_name, msg_index):
                 parts = line.split(None, 1)
                 if len(parts) == 2 and "=" in parts[1]:
                     lines.append(line)
+                    continue
+                if len(line.split()) > 3:
+                    print(f"[Warning] {path}: '{line}' is not a member of the generated message")
                     continue
                 lines.append(" ".join(line.split()))
                 found = nested_of(parts[0], project)
