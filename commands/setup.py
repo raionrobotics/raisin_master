@@ -1132,7 +1132,7 @@ def transform_data_type(data_type, project_name):
                 f"std::array<{project_name}::msg::{base_type}, {size}>",
                 base_type,
                 subproject_path,
-                True,
+                False,
             )
         elif subproject_path:
             return (
