@@ -20,7 +20,10 @@ class SlowBodyTests(unittest.TestCase):
         self.offsets = []
         self.clock = 0
 
-    def download(self, delays, *, robot=True, fallback=False, wrong_digest=False):
+    def download(
+        self, delays, *, robot=True, fallback=False, wrong_digest=False, attempts=7,
+        no_ranges=False,
+    ):
         case = self
 
         def get(url, *, headers, **kw):
@@ -44,6 +47,8 @@ class SlowBodyTests(unittest.TestCase):
                         "Content-Length": str(len(case.data)-offset),
                         "X-Content-Hash": case.digest,
                     }
+                    if no_ranges:
+                        self.headers["Accept-Ranges"] = "none"
                     if offset:
                         self.headers["Content-Range"] = (
                             f"bytes {offset}-{len(case.data)-1}/{len(case.data)}"
@@ -76,7 +81,7 @@ class SlowBodyTests(unittest.TestCase):
             clock.sleep.return_value = None
             result = client._download_to_path(
                 "https://example.invalid/file", self.dest, robot_package=robot,
-                max_attempts=7,
+                max_attempts=attempts,
             )
         if result[0]:
             self.assertEqual(self.dest.read_bytes(), self.data)
@@ -91,18 +96,41 @@ class SlowBodyTests(unittest.TestCase):
         self.assertEqual(self.download([lambda i: 2 if i < 81920 else 5, 0]), (True, None))
         self.assertEqual(self.offsets, [0, 14 * 8192])
 
-    def test_sustained_trickle_keeps_partial_and_stops_at_network_budget(self):
-        self.assertEqual(self.download([4] * 4), (False, "timeout"))
-        self.assertEqual(self.offsets, [0, 40960, 81920, 122880])
-        self.assertEqual(self.part.read_bytes(), self.data[:163840])
-        self.assertFalse(self.dest.exists())
+    def test_consistently_slow_link_keeps_the_second_connection(self):
+        self.assertEqual(self.download([4, 4, 4, 4]), (True, None))
+        self.assertEqual(self.offsets, [0, 40960])
+
+    def test_no_speculative_retry_on_last_attempt(self):
+        self.assertEqual(self.download([4], attempts=1), (True, None))
+        self.assertEqual(self.offsets, [0])
+
+    def test_one_read_of_jitter_near_the_floor_does_not_restart(self):
+        self.assertEqual(self.download([2.001]), (True, None))
+        self.assertEqual(self.offsets, [0])
+
+    def test_consistently_slow_origin_ignoring_ranges_can_finish(self):
+        self.assertEqual(self.download([4, 4], fallback=True), (True, None))
+        self.assertEqual(self.offsets, [0, 40960])
+
+    def test_explicit_no_ranges_keeps_the_first_connection(self):
+        self.assertEqual(self.download([4], no_ranges=True), (True, None))
+        self.assertEqual(self.offsets, [0])
+
+    def test_real_interruption_after_slow_reconnect_can_resume(self):
+        def interrupted(i):
+            if i >= 6 * 8192:
+                raise client.requests.ChunkedEncodingError("truncated")
+            return 0
+
+        self.assertEqual(self.download([4, interrupted, 0]), (True, None))
+        self.assertEqual(self.offsets, [0, 5 * 8192, 6 * 8192])
 
     def test_unchanged_human_download(self):
         self.assertEqual(self.download([5], robot=False), (True, None))
         self.assertEqual(self.offsets, [0])
 
     def test_floor_is_inclusive_and_last_chunk_can_complete(self):
-        self.assertEqual(self.download([lambda i: 2 if i < 31*8192 else 25]), (True, None))
+        self.assertEqual(self.download([lambda i: 2 if i < 31 * 8192 else 25]), (True, None))
         self.assertEqual(self.offsets, [0])
 
     def test_ignored_range_replaces_instead_of_appending(self):
@@ -112,6 +140,7 @@ class SlowBodyTests(unittest.TestCase):
     def test_missing_hash_on_resumed_slice_cannot_bypass_validation(self):
         self.assertFalse(self.download([4, 0], wrong_digest=True)[0])
         self.assertFalse(self.dest.exists())
+        self.assertFalse(self.part.exists())
 
     def test_just_above_floor_does_not_restart(self):
         self.assertEqual(self.download([1.95]), (True, None))

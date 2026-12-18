@@ -2444,6 +2444,12 @@ _ROBOT_RETRY_WAIT_SECONDS = 120.0
 # A socket timeout alone permits a peer to drip data indefinitely.
 _ROBOT_PROGRESS_SECONDS = 20.0
 _ROBOT_PROGRESS_BYTES_PER_SECOND = 4096
+_DOWNLOAD_CHUNK_BYTES = 8192
+
+
+class _SlowRobotBody(requests.Timeout):
+    """A partial body is making too little progress to keep this connection."""
+
 
 # Partial downloads live beside the target under this suffix, never at the
 # final path — the installer must never see a half-written archive.
@@ -2550,6 +2556,7 @@ def _attempt_download(
     timeout: int,
     require_content_hash: bool = False,
     robot_package: bool = False,
+    retry_slow_body: bool = False,
 ) -> None:
     """One download attempt. Raises on any failure; renames into place on success."""
     known_hash = _read_part_state(part_path)
@@ -2601,7 +2608,8 @@ def _attempt_download(
             # branch cannot be taken again.
             return _attempt_download(
                 url, part_path, download_path, headers, params, timeout,
-                require_content_hash, robot_package,
+                require_content_hash, robot_package=robot_package,
+                retry_slow_body=retry_slow_body,
             )
         resp.raise_for_status()
 
@@ -2626,6 +2634,7 @@ def _attempt_download(
         expected = _expected_content_hash(resp.headers)
         if robot_package and resume_from:
             if not expected:
+                _discard_part(part_path)
                 raise ContentHashMissing("no digest on resumed robot response")
             if expected != known_hash:
                 _discard_part(part_path)
@@ -2652,11 +2661,16 @@ def _attempt_download(
         announced = _announced_body_length(resp.headers)
         # Only interrupt a resumable robot body. Count this response alone,
         # after hashing the saved prefix. The final chunk always gets verified.
-        monitor = robot_package and bool(expected)
+        monitor = (
+            retry_slow_body
+            and robot_package
+            and bool(expected)
+            and resp.headers.get("Accept-Ranges", "").strip().lower() != "none"
+        )
         window_start = time.monotonic() if monitor else 0.0
-        window_bytes = 0
+        window_start_bytes = 0
         with open(part_path, "ab" if resume_from else "wb") as f:
-            for chunk in resp.iter_content(chunk_size=8192):
+            for chunk in resp.iter_content(chunk_size=_DOWNLOAD_CHUNK_BYTES):
                 digest.update(chunk)
                 received += len(chunk)
                 f.write(chunk)
@@ -2664,9 +2678,12 @@ def _attempt_download(
                     now = time.monotonic()
                     elapsed = now - window_start
                     if elapsed >= _ROBOT_PROGRESS_SECONDS:
-                        if received - window_bytes < elapsed * _ROBOT_PROGRESS_BYTES_PER_SECOND:
-                            raise requests.Timeout("slow robot package transfer")
-                        window_start, window_bytes = now, received
+                        # A read in flight can be one chunk short of the
+                        # nominal rate even on a steady connection.
+                        minimum = elapsed * _ROBOT_PROGRESS_BYTES_PER_SECOND
+                        if received - window_start_bytes + _DOWNLOAD_CHUNK_BYTES < minimum:
+                            raise _SlowRobotBody("slow robot package transfer")
+                        window_start, window_start_bytes = now, received
 
         # A connection cut cleanly between chunks raises nothing, so without
         # this a truncated body would be renamed into place whenever the server
@@ -2704,12 +2721,20 @@ def _download_to_path(
     context = f" for '{error_context}'" if error_context else ""
     error_code = ERROR_UNKNOWN
     wait_left = _ROBOT_RETRY_WAIT_SECONDS
+    # One fresh connection can escape a stalled flow. Repeated interruptions
+    # would use up the retry budget on a consistently slow link.
+    retry_slow_body = robot_package
 
     for attempt in range(max_attempts):
         try:
             _attempt_download(
                 url, part_path, download_path, headers, params, timeout,
-                require_content_hash, robot_package,
+                require_content_hash, robot_package=robot_package,
+                retry_slow_body=(
+                    retry_slow_body
+                    and attempt + 1 < min(max_attempts, _MAX_DOWNLOAD_ATTEMPTS)
+                    and wait_left >= _BACKOFF_BASE_SECONDS * 2**attempt
+                ),
             )
             return (True, None)
         except (
@@ -2718,6 +2743,8 @@ def _download_to_path(
             ContentHashMismatch,
             ContentHashMissing,
         ) as e:
+            if isinstance(e, _SlowRobotBody):
+                retry_slow_body = False
             # iter_content can raise before we reach the short-body length
             # check, even on a fixed-length response. Use the same bounded
             # network retry and the partial file already saved by the robot.
