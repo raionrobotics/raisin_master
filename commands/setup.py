@@ -1819,10 +1819,16 @@ def deploy_install_packages():
         os_version=g.os_version,
         architecture=g.architecture,
     )
+    ignored = set(get_repos_to_ignore())
+    src = workspace / "src"
     deployed = runtime_prefix.deploy_packages(
         context,
         workspace / "install",
-        skip=_packages_built_from_src(workspace, set(get_repos_to_ignore())),
+        skip=_packages_built_from_src(workspace, ignored),
+        source_overlay=src.is_dir() and any(
+            p.is_dir() and not {p.name, get_repo_name_from_path(p) or p.name} <= ignored
+            for p in src.iterdir()
+        ),
     )
     if not deployed:
         print(
