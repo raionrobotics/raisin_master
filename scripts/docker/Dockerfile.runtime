@@ -1,0 +1,55 @@
+FROM ubuntu:24.04
+# Runtime libraries of an installed raisin workspace; the workspace itself is mounted, not built here.
+# libusb-1.0-0-dev: libdepthai-core links the unversioned libusb-1.0.so.
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libavcodec60 \
+      libavformat60 \
+      libavutil58 \
+      libswscale7 \
+      libboost-serialization1.83.0 \
+      libboost-timer1.83.0 \
+      libccolamd3 \
+      libcholmod5 \
+      libcurl4t64 \
+      libdw1t64 \
+      libfmt9 \
+      libgeographiclib26 \
+      libglib2.0-0t64 \
+      libglx0 \
+      libopengl0 \
+      libegl1 \
+      libgomp1 \
+      libgstreamer1.0-0 \
+      libgstreamer-plugins-base1.0-0 \
+      libicu74 \
+      libjpeg-turbo8 \
+      libjsoncpp25 \
+      libompl16 \
+      libopencv-contrib406t64 \
+      libopencv-calib3d406t64 \
+      libopencv-core406t64 \
+      libopencv-highgui406t64 \
+      libopencv-imgcodecs406t64 \
+      libopencv-imgproc406t64 \
+      libopencv-videoio406t64 \
+      libopencv-video406t64 \
+      libopus0 \
+      libpcl-common1.14 \
+      libpcl-features1.14 \
+      libpcl-io1.14 \
+      libpng16-16t64 \
+      libpulse0 \
+      libsdl2-2.0-0 \
+      libspdlog1.12 \
+      libspeexdsp1 \
+      libssh2-1t64 \
+      libusb-1.0-0-dev \
+      libuv1t64 \
+      libwebp7 \
+      libx11-6 \
+      libyaml-cpp0.8 \
+      libgl1-mesa-dri \
+      libegl-mesa0 \
+      ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
