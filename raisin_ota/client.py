@@ -2441,6 +2441,9 @@ _BACKOFF_MAX_SECONDS = 30.0
 _MAX_DOWNLOAD_ATTEMPTS = 4
 _ROBOT_BUSY_ATTEMPTS = 7
 _ROBOT_RETRY_WAIT_SECONDS = 120.0
+# A socket timeout alone permits a peer to drip data indefinitely.
+_ROBOT_PROGRESS_SECONDS = 20.0
+_ROBOT_PROGRESS_BYTES_PER_SECOND = 4096
 
 # Partial downloads live beside the target under this suffix, never at the
 # final path — the installer must never see a half-written archive.
@@ -2546,6 +2549,7 @@ def _attempt_download(
     params: Optional[dict],
     timeout: int,
     require_content_hash: bool = False,
+    robot_package: bool = False,
 ) -> None:
     """One download attempt. Raises on any failure; renames into place on success."""
     known_hash = _read_part_state(part_path)
@@ -2597,7 +2601,7 @@ def _attempt_download(
             # branch cannot be taken again.
             return _attempt_download(
                 url, part_path, download_path, headers, params, timeout,
-                require_content_hash,
+                require_content_hash, robot_package,
             )
         resp.raise_for_status()
 
@@ -2613,13 +2617,19 @@ def _attempt_download(
         # been written, and blames the wrong thing.
         if resume_from:
             start = _content_range_start(resp.headers)
-            if start is not None and start != resume_from:
+            if start != resume_from and (robot_package or start is not None):
                 _discard_part(part_path)
                 raise requests.ConnectionError(
                     f"server resumed at byte {start}, expected {resume_from}"
                 )
 
         expected = _expected_content_hash(resp.headers)
+        if robot_package and resume_from:
+            if not expected:
+                raise ContentHashMissing("no digest on resumed robot response")
+            if expected != known_hash:
+                _discard_part(part_path)
+                raise ContentHashMismatch("digest changed on resumed robot response")
         if not expected:
             if require_content_hash:
                 _discard_part(part_path)
@@ -2639,16 +2649,28 @@ def _attempt_download(
             else hashlib.sha256()
         )
         received = 0
+        announced = _announced_body_length(resp.headers)
+        # Only interrupt a resumable robot body. Count this response alone,
+        # after hashing the saved prefix. The final chunk always gets verified.
+        monitor = robot_package and bool(expected)
+        window_start = time.monotonic() if monitor else 0.0
+        window_bytes = 0
         with open(part_path, "ab" if resume_from else "wb") as f:
             for chunk in resp.iter_content(chunk_size=8192):
                 digest.update(chunk)
                 received += len(chunk)
                 f.write(chunk)
+                if monitor and announced is not None and received < announced:
+                    now = time.monotonic()
+                    elapsed = now - window_start
+                    if elapsed >= _ROBOT_PROGRESS_SECONDS:
+                        if received - window_bytes < elapsed * _ROBOT_PROGRESS_BYTES_PER_SECOND:
+                            raise requests.Timeout("slow robot package transfer")
+                        window_start, window_bytes = now, received
 
         # A connection cut cleanly between chunks raises nothing, so without
         # this a truncated body would be renamed into place whenever the server
         # sends no digest to check it against.
-        announced = _announced_body_length(resp.headers)
         if announced is not None and received < announced:
             raise requests.ConnectionError(
                 f"incomplete body: got {received} of {announced} bytes"
@@ -2687,7 +2709,7 @@ def _download_to_path(
         try:
             _attempt_download(
                 url, part_path, download_path, headers, params, timeout,
-                require_content_hash,
+                require_content_hash, robot_package,
             )
             return (True, None)
         except (
