@@ -63,6 +63,16 @@ class Request {
     return "@@PROJECT_NAME@@::srv::@@SERVICE_NAME@@::Request";
   }
 
+  /** The request part of the .srv definition with every nested message appended. */
+  inline static const char* getDefinition() {
+    return @@REQUEST_DEFINITION@@;
+  }
+
+  /** SHA-256 of the serialization format line and getDefinition(), hex. */
+  inline static const char* getDefinitionHash() {
+    return "@@REQUEST_DEFINITION_HASH@@";
+  }
+
   @@REQUEST_MEMBERS@@
   using ConstSharedPtr = std::shared_ptr<const @@PROJECT_NAME@@::srv::@@SERVICE_NAME@@::Request>;
   using SharedPtr = std::shared_ptr<@@PROJECT_NAME@@::srv::@@SERVICE_NAME@@::Request>;
@@ -103,6 +113,16 @@ class Response {
 
   inline static std::string getDataType() {
     return "@@PROJECT_NAME@@::srv::@@SERVICE_NAME@@::Response";
+  }
+
+  /** The response part of the .srv definition with every nested message appended. */
+  inline static const char* getDefinition() {
+    return @@RESPONSE_DEFINITION@@;
+  }
+
+  /** SHA-256 of the serialization format line and getDefinition(), hex. */
+  inline static const char* getDefinitionHash() {
+    return "@@RESPONSE_DEFINITION_HASH@@";
   }
 
   @@RESPONSE_MEMBERS@@

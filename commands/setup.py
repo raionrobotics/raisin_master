@@ -350,13 +350,14 @@ def stage_own_generated_headers(generated_dir, definitions, own_source, staging_
             shutil.copy2(entry, staging_include / entry.name)
 
 
-def create_service_file(srv_file, project_directory):
+def create_service_file(srv_file, project_directory, msg_index):
     """
     Create a service file based on the template, replacing the appropriate placeholders.
     The file is saved in <g.script_directory>/include/<project_directory>/srv.
 
     :param srv_file: Path to the .srv file
     :param project_directory: Path to the project directory
+    :param msg_index: (package, message name) to .msg path, for the nested definitions
     """
     template_path = os.path.join(g.script_directory, "templates", "ServiceTemplate.hpp")
 
@@ -379,10 +380,10 @@ def create_service_file(srv_file, project_directory):
     service_name = os.path.basename(srv_file).replace(".srv", "")
 
     # Read the service file and split it into request and response parts
-    with open(srv_file, "r") as srv_file_content:
+    with open(srv_file, "r", encoding="utf-8") as srv_file_content:
         srv_content = srv_file_content.read()
 
-    with open(srv_file, "r") as srv_file_content:
+    with open(srv_file, "r", encoding="utf-8") as srv_file_content:
         lines = srv_file_content.readlines()
 
     # Split the content into request and response sections
@@ -444,6 +445,11 @@ def create_service_file(srv_file, project_directory):
     # Replace placeholders in the template
     class_name = service_name.replace("_", "")
     service_content = template_content.replace("@@SERVICE_NAME@@", class_name)
+    definitions = {
+        part: definition_text(
+            content.split("\n"), f"{srv_file} ({part.lower()})", project_name, set(), msg_index)
+        for part, content in (("REQUEST", request_content), ("RESPONSE", response_content))
+    }
     service_content = service_content.replace("@@INCLUDE_PATH@@", "\n".join(includes))
     service_content = service_content.replace(
         "@@REQUEST_INCLUDES@@", "\n".join(request_includes)
@@ -531,6 +537,11 @@ def create_service_file(srv_file, project_directory):
     ).lower()
     snake_str = snake_str.replace("__", "_")
     output_path = os.path.join(include_project_srv_dir, f"{snake_str}.hpp")
+
+    for part, (definition, definition_hash) in definitions.items():
+        service_content = service_content.replace(f"@@{part}_DEFINITION_HASH@@", definition_hash)
+        service_content = service_content.replace(
+            f"@@{part}_DEFINITION@@", cpp_bytes_literal(definition))
 
     with open(output_path, "w") as output_file:
         output_file.write(service_content)
@@ -1284,7 +1295,95 @@ def create_action_file(action_file, project_directory):
     )
 
 
-def create_message_file(msg_file, project_directory):
+def cpp_bytes_literal(text):
+    """
+    C++ string literal of the UTF-8 bytes of text: bytes outside printable ASCII as octal escapes, so
+    the compiler's source and execution charsets do not matter, in short adjacent pieces that every
+    compiler accepts.
+    """
+    pieces, piece = [], ""
+    for byte in text.encode("utf-8"):
+        char = chr(byte)
+        piece += char if 32 <= byte < 127 and char not in '"\\?' else f"\\{byte:03o}"
+        if len(piece) >= 1000:
+            pieces.append(piece)
+            piece = ""
+    if piece or not pieces:
+        pieces.append(piece)
+    return "\n      ".join(f'"{piece}"' for piece in pieces)
+
+
+SERIALIZATION_FORMAT = 1
+
+
+def message_definition(msg_file, project_name, msg_index):
+    """
+    Return the message's definition and its hash, as definition_text() makes them.
+    """
+    with open(msg_file, "r", encoding="utf-8") as definition_file:
+        return definition_text(definition_file.read().split("\n"), msg_file, project_name,
+            {(project_name, Path(msg_file).stem)}, msg_index)
+
+
+def definition_text(source_lines, label, project_name, seen, msg_index):
+    """
+    Return the definition read from source_lines followed by every message it nests, and the SHA-256
+    of the serialization format line and that text.
+    Lines are cut at '#' and stripped as the generator reads them; field lines also have their
+    whitespace collapsed, constant lines keep their value as written, and lines the generator makes no
+    member of are left out. A bare Header is the package's own Header, as the generator types it.
+    A nested message found neither among the generated nor the installed messages fails generation.
+    """
+    def nested_of(data_type, project):
+        base = re.sub(r"\[[^\]]*\]$", "", data_type)
+        if base in TYPE_MAPPING or base.split("<", 1)[0] in ("string", "wstring"):
+            return None
+        package, _, name = base.rpartition("/")
+        return (package.split("/", 1)[0] or project, name)
+
+    def own_lines(raw_lines, where, project):
+        lines, nested = [], []
+        for raw in raw_lines:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) == 2 and "=" in parts[1]:
+                lines.append(line)
+                continue
+            if len(line.split()) > 3:
+                print(f"[Warning] {where}: '{line}' is not a member of the generated message")
+                continue
+            lines.append(" ".join(line.split()))
+            found = nested_of(parts[0], project)
+            if found:
+                nested.append(found)
+        return lines, nested
+
+    text, todo = own_lines(source_lines, label, project_name)
+    sections, seen = {}, set(seen)
+    while todo:
+        key = todo.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        path = msg_index.get(key)
+        if path is None:
+            raise RuntimeError(
+                f"{label}: no {key[0]}/msg/{key[1]}.msg among install/messages and this build's "
+                f"messages; build or install package {key[0]} first, or fix the field type")
+        with open(path, "r", encoding="utf-8") as definition_file:
+            lines, more = own_lines(definition_file.read().split("\n"), path, key[0])
+        sections[key] = lines
+        todo.extend(more)
+    for (project, name), lines in sorted(sections.items()):
+        text += ["=" * 80, f"MSG: {project}/{name}"] + lines
+    definition = "\n".join(text) + "\n"
+    hashed = f"raisin serialization {SERIALIZATION_FORMAT}\n{definition}"
+    return definition, hashlib.sha256(hashed.encode("utf-8")).hexdigest()
+
+
+def create_message_file(msg_file, project_directory, msg_index):
     """
     Create a message file based on the template, replacing '@@MESSAGE_NAME@@' with the message file name.
     The file is saved in <g.script_directory>/include/<project_directory>/msg.
@@ -1448,6 +1547,11 @@ def create_message_file(msg_file, project_directory):
     ).lower()
     snake_str = snake_str.replace("__", "_")
     output_path = os.path.join(include_project_msg_dir, f"{snake_str}.hpp")
+
+    # Last, so that "@@" inside a definition is never taken for a placeholder.
+    definition, definition_hash = message_definition(msg_file, project_name, msg_index)
+    message_content = message_content.replace("@@DEFINITION_HASH@@", definition_hash)
+    message_content = message_content.replace("@@DEFINITION@@", cpp_bytes_literal(definition))
 
     with open(output_path, "w") as output_file:
         output_file.write(message_content)
@@ -2372,12 +2476,17 @@ def setup(
         srv_files.extend(generated_srvs)
 
     # Handle .msg files
+    # A cross build reads its own target's messages; a package build's install_dir was just
+    # emptied, so it reads the workspace install like a plain build.
+    installed = Path(g.script_directory) / (install_dir if cross else "install") / "messages"
+    msg_index = {(p.parent.parent.name, p.stem): str(p) for p in installed.glob("*/msg/*.msg")}
+    msg_index.update({(Path(f).parent.parent.name, Path(f).stem): f for f in msg_files})
     for msg_file in msg_files:
-        create_message_file(msg_file, Path(msg_file).parent.parent)
+        create_message_file(msg_file, Path(msg_file).parent.parent, msg_index)
 
     # Handle .srv files
     for srv_file in srv_files:
-        create_service_file(srv_file, Path(srv_file).parent.parent)
+        create_service_file(srv_file, Path(srv_file).parent.parent, msg_index)
 
     # Every interface above has a header to build against. The install carries the definitions
     # of the interface packages it defines: in a package publish those under its own source (an

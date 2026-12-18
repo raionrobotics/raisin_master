@@ -113,6 +113,12 @@ class TestSetupDeploy(unittest.TestCase):
         imu = source_repo / "messages" / "sensor_msgs" / "msg" / "Imu.msg"
         imu.parent.mkdir(parents=True)
         imu.write_text("float32 angular_velocity_x\n", encoding="utf-8")
+        uuid = source_repo / "messages" / "unique_identifier_msgs" / "msg" / "UUID.msg"
+        uuid.parent.mkdir(parents=True)
+        uuid.write_text("uint8[16] uuid\n", encoding="utf-8")
+        time = source_repo / "messages" / "builtin_interfaces" / "msg" / "Time.msg"
+        time.parent.mkdir(parents=True)
+        time.write_text("int32 sec\nuint32 nanosec\n", encoding="utf-8")
         action = source_repo / "messages" / "sensor_msgs" / "action" / "Inspect.action"
         action.parent.mkdir(parents=True)
         action.write_text(
