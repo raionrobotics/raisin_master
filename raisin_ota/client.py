@@ -13,6 +13,7 @@ All operations fail gracefully — OTA is supplementary, never blocks existing f
 import base64
 import errno
 from email.utils import parsedate_to_datetime
+from enum import Enum, auto
 import json
 import math
 import os
@@ -2441,6 +2442,16 @@ _BACKOFF_MAX_SECONDS = 30.0
 _MAX_DOWNLOAD_ATTEMPTS = 4
 _ROBOT_BUSY_ATTEMPTS = 7
 _ROBOT_RETRY_WAIT_SECONDS = 120.0
+# A socket timeout alone permits a peer to drip data indefinitely.
+_ROBOT_PROGRESS_SECONDS = 20.0
+_ROBOT_PROGRESS_BYTES_PER_SECOND = 4096
+_DOWNLOAD_CHUNK_BYTES = 8192
+
+
+class _DownloadOutcome(Enum):
+    COMPLETE = auto()
+    RECONNECT_SLOW_BODY = auto()
+
 
 # Partial downloads live beside the target under this suffix, never at the
 # final path — the installer must never see a half-written archive.
@@ -2546,8 +2557,10 @@ def _attempt_download(
     params: Optional[dict],
     timeout: int,
     require_content_hash: bool = False,
-) -> None:
-    """One download attempt. Raises on any failure; renames into place on success."""
+    robot_package: bool = False,
+    retry_slow_body: bool = False,
+) -> _DownloadOutcome:
+    """Complete the file or keep a slow partial for reconnection. Raise on failure."""
     known_hash = _read_part_state(part_path)
     try:
         existing = part_path.stat().st_size
@@ -2597,7 +2610,8 @@ def _attempt_download(
             # branch cannot be taken again.
             return _attempt_download(
                 url, part_path, download_path, headers, params, timeout,
-                require_content_hash,
+                require_content_hash, robot_package=robot_package,
+                retry_slow_body=retry_slow_body,
             )
         resp.raise_for_status()
 
@@ -2613,13 +2627,20 @@ def _attempt_download(
         # been written, and blames the wrong thing.
         if resume_from:
             start = _content_range_start(resp.headers)
-            if start is not None and start != resume_from:
+            if start != resume_from and (robot_package or start is not None):
                 _discard_part(part_path)
                 raise requests.ConnectionError(
                     f"server resumed at byte {start}, expected {resume_from}"
                 )
 
         expected = _expected_content_hash(resp.headers)
+        if robot_package and resume_from:
+            if not expected:
+                _discard_part(part_path)
+                raise ContentHashMissing("no digest on resumed robot response")
+            if expected != known_hash:
+                _discard_part(part_path)
+                raise ContentHashMismatch("digest changed on resumed robot response")
         if not expected:
             if require_content_hash:
                 _discard_part(part_path)
@@ -2639,16 +2660,36 @@ def _attempt_download(
             else hashlib.sha256()
         )
         received = 0
+        announced = _announced_body_length(resp.headers)
+        # Only interrupt a resumable robot body. Count this response alone,
+        # after hashing the saved prefix. The final chunk always gets verified.
+        monitor = (
+            retry_slow_body
+            and robot_package
+            and bool(expected)
+            and resp.headers.get("Accept-Ranges", "").strip().lower() != "none"
+        )
+        window_start = time.monotonic() if monitor else 0.0
+        window_start_bytes = 0
         with open(part_path, "ab" if resume_from else "wb") as f:
-            for chunk in resp.iter_content(chunk_size=8192):
+            for chunk in resp.iter_content(chunk_size=_DOWNLOAD_CHUNK_BYTES):
                 digest.update(chunk)
                 received += len(chunk)
                 f.write(chunk)
+                if monitor and announced is not None and received < announced:
+                    now = time.monotonic()
+                    elapsed = now - window_start
+                    if elapsed >= _ROBOT_PROGRESS_SECONDS:
+                        # A read in flight can be one chunk short of the
+                        # nominal rate even on a steady connection.
+                        minimum = elapsed * _ROBOT_PROGRESS_BYTES_PER_SECOND
+                        if received - window_start_bytes + _DOWNLOAD_CHUNK_BYTES < minimum:
+                            return _DownloadOutcome.RECONNECT_SLOW_BODY
+                        window_start, window_start_bytes = now, received
 
         # A connection cut cleanly between chunks raises nothing, so without
         # this a truncated body would be renamed into place whenever the server
         # sends no digest to check it against.
-        announced = _announced_body_length(resp.headers)
         if announced is not None and received < announced:
             raise requests.ConnectionError(
                 f"incomplete body: got {received} of {announced} bytes"
@@ -2660,6 +2701,31 @@ def _attempt_download(
 
     part_path.replace(download_path)
     _discard_part(part_path)
+    return _DownloadOutcome.COMPLETE
+
+
+def _download_backoff_limit(attempt: int) -> float:
+    return min(_BACKOFF_BASE_SECONDS * 2**attempt, _BACKOFF_MAX_SECONDS)
+
+
+def _can_retry_slow_body(
+    *,
+    retry_available: bool,
+    attempt: int,
+    max_attempts: int,
+    wait_left: float,
+) -> bool:
+    """Only interrupt a live transfer if another attempt and its full backoff fit."""
+    return (
+        retry_available
+        and attempt + 1 < min(max_attempts, _MAX_DOWNLOAD_ATTEMPTS)
+        and wait_left >= _download_backoff_limit(attempt)
+    )
+
+
+def _download_backoff_seconds(attempt: int) -> float:
+    window = _download_backoff_limit(attempt)
+    return random.uniform(window / 2, window)
 
 
 def _download_to_path(
@@ -2675,21 +2741,31 @@ def _download_to_path(
 ) -> tuple:
     """Download to `download_path` with resume, verification and bounded retry.
 
+    `robot_package` selects the resume and retry rules for the robot-authenticated
+    package endpoint. Only that path can reconnect once for slow progress.
+
     Returns `(ok, error_code)`; `error_code` is None on success and otherwise a
     member of the install-event taxonomy, ready to attach to a failed event.
     """
     part_path = download_path.with_name(download_path.name + _PART_SUFFIX)
     context = f" for '{error_context}'" if error_context else ""
     error_code = ERROR_UNKNOWN
+    reason = "no download attempts available"
     wait_left = _ROBOT_RETRY_WAIT_SECONDS
+    slow_body_retry_available = robot_package
 
     for attempt in range(max_attempts):
         try:
-            _attempt_download(
+            outcome = _attempt_download(
                 url, part_path, download_path, headers, params, timeout,
-                require_content_hash,
+                require_content_hash, robot_package=robot_package,
+                retry_slow_body=_can_retry_slow_body(
+                    retry_available=slow_body_retry_available,
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                    wait_left=wait_left,
+                ),
             )
-            return (True, None)
         except (
             requests.RequestException,
             OSError,
@@ -2703,7 +2779,7 @@ def _download_to_path(
                 error_code = ERROR_NETWORK
             else:
                 error_code = classify_download_error(e)
-            print(f"⚠️ OTA download failed{context} [{error_code}]: {e}")
+            reason = f"[{error_code}]: {e}"
 
             if attempt == max_attempts - 1:
                 break
@@ -2722,15 +2798,27 @@ def _download_to_path(
                     break
                 if robot_package and attempt + 1 >= _MAX_DOWNLOAD_ATTEMPTS:
                     break
-                window = min(_BACKOFF_BASE_SECONDS * (2**attempt), _BACKOFF_MAX_SECONDS)
-                delay = random.uniform(window / 2, window)
-            if robot_package:
-                if delay > wait_left:
-                    break
-                wait_left -= delay
-            print(f"   retrying in {delay:.1f}s ({attempt + 2}/{max_attempts})")
-            time.sleep(delay)
+                delay = _download_backoff_seconds(attempt)
+            if robot_package and delay > wait_left:
+                break
+        else:
+            if outcome is _DownloadOutcome.COMPLETE:
+                return (True, None)
+            # Keep the next connection even on a consistently slow link.
+            # A real interruption can still use the remaining network retries.
+            slow_body_retry_available = False
+            reason = "slow robot package transfer"
+            delay = _download_backoff_seconds(attempt)
 
+        if robot_package:
+            wait_left -= delay
+        print(
+            f"OTA download{context} {reason}, retrying in {delay:.1f}s "
+            f"({attempt + 2}/{max_attempts})"
+        )
+        time.sleep(delay)
+
+    print(f"⚠️ OTA download failed{context} {reason}")
     return (False, error_code)
 
 
