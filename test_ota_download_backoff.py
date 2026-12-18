@@ -31,10 +31,26 @@ class DownloadBackoffTests(unittest.TestCase):
             return result, send, [c.args[0] for c in sleep.call_args_list]
 
     def test_busy_budget_and_server_floor(self):
-        result, send, waits = self.download([refusal(503, "6"), refusal(429, "60"), None])
+        result, send, waits = self.download([
+            refusal(503, "6"), refusal(429, "60"), client._DownloadOutcome.COMPLETE,
+        ])
         self.assertEqual(result, (True, None))
         self.assertTrue(6 <= waits[0] <= 6.9 and 60 <= waits[1] <= 69)
         self.assertEqual(send.call_args_list[0], send.call_args_list[-1])
+
+    def test_busy_response_after_slow_reconnect_preserves_robot_policy(self):
+        result, send, waits = self.download([
+            client._DownloadOutcome.RECONNECT_SLOW_BODY,
+            refusal(503, "12"),
+            client._DownloadOutcome.COMPLETE,
+        ])
+        self.assertEqual(result, (True, None))
+        self.assertTrue(all(c.kwargs["robot_package"] for c in send.call_args_list))
+        self.assertEqual(
+            [c.kwargs["retry_slow_body"] for c in send.call_args_list],
+            [True, False, False],
+        )
+        self.assertGreaterEqual(waits[1], 12)
 
     def test_oversized_hint_does_not_get_shortened(self):
         for hints in [["121"], ["89", "40"]]:
@@ -53,7 +69,9 @@ class DownloadBackoffTests(unittest.TestCase):
 
     def test_http_date(self):
         with patch.object(client.time, "time", return_value=0):
-            _, _, waits = self.download([refusal(503, "Thu, 01 Jan 1970 00:00:09 GMT"), None])
+            _, _, waits = self.download([
+                refusal(503, "Thu, 01 Jan 1970 00:00:09 GMT"), client._DownloadOutcome.COMPLETE,
+            ])
         self.assertTrue(9 <= waits[0] <= 10.35)
 
     def test_unrelated_failures_and_non_robot_scope(self):
@@ -64,10 +82,14 @@ class DownloadBackoffTests(unittest.TestCase):
 
     def test_repeated_body_interruptions_use_the_network_budget(self):
         short = ChunkedEncodingError("short body")
-        result, send, waits = self.download([short] * 7)
+        with patch("builtins.print") as log:
+            result, send, waits = self.download([short] * 7)
         self.assertEqual(result, (False, "network"))
         self.assertEqual(send.call_count, 4)
         self.assertEqual(len(waits), 3)
+        failures = [c.args[0] for c in log.call_args_list if "download failed" in c.args[0]]
+        self.assertEqual(len(failures), 1)
+        self.assertIn("short body", failures[0])
 
     def test_unclassified_request_failure_still_stops_immediately(self):
         result, send, waits = self.download([client.requests.RequestException()])

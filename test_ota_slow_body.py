@@ -97,12 +97,26 @@ class SlowBodyTests(unittest.TestCase):
         self.assertEqual(self.offsets, [0, 14 * 8192])
 
     def test_consistently_slow_link_keeps_the_second_connection(self):
-        self.assertEqual(self.download([4, 4, 4, 4]), (True, None))
+        with patch("builtins.print") as log:
+            self.assertEqual(self.download([4, 4, 4, 4]), (True, None))
         self.assertEqual(self.offsets, [0, 40960])
+        log.assert_called_once()
+        self.assertIn("retrying", log.call_args.args[0])
+        self.assertNotIn("download failed", log.call_args.args[0])
 
     def test_no_speculative_retry_on_last_attempt(self):
         self.assertEqual(self.download([4], attempts=1), (True, None))
         self.assertEqual(self.offsets, [0])
+
+    def test_slow_link_keeps_connection_when_backoff_exceeds_wait_budget(self):
+        with patch.object(client, "_ROBOT_RETRY_WAIT_SECONDS", 0.5):
+            self.assertEqual(self.download([4]), (True, None))
+        self.assertEqual(self.offsets, [0])
+
+    def test_slow_link_can_reconnect_when_backoff_fits_exactly(self):
+        with patch.object(client, "_ROBOT_RETRY_WAIT_SECONDS", 1.0):
+            self.assertEqual(self.download([4, 0]), (True, None))
+        self.assertEqual(self.offsets, [0, 40960])
 
     def test_one_read_of_jitter_near_the_floor_does_not_restart(self):
         self.assertEqual(self.download([2.001]), (True, None))
