@@ -315,7 +315,7 @@ def _install(
                 transaction, build_type, repo_ignore_set
             )
         if is_successful:
-            is_successful = transaction.commit()
+            is_successful = transaction.commit(source_packages=source_packages)
         if is_successful:
             print("🎉🎉🎉 Installation process finished successfully.")
         else:
@@ -480,6 +480,7 @@ def _resolve_packages(
             )
             continue
         processed_specs.add(request)
+        transaction.selected_packages.setdefault(build_type, set()).add(package_name)
 
         downloaded = downloaded_packages.get(package_name)
         if downloaded and spec.contains(parse_version(str(downloaded["version"]))):

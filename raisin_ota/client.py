@@ -618,6 +618,58 @@ def _report_restored_snapshot(
     )
 
 
+_LOGGING_CLIENTS = {"raisin_robot_packages": "0.1.29", "raisin_gui": "0.2.30"}
+_LOGGING_RUNTIME = frozenset({"raisin", *_LOGGING_CLIENTS})
+
+
+def _logging_compatibility_error(
+    staging: Path, changed, build_type: str, sources=frozenset(), *, require_core=False
+) -> Optional[str]:
+    """Check both sides of the fatal handler change before activating binaries."""
+    from packaging.version import Version
+
+    # Older apps only register with RaiSim. A new core would exit instead of
+    # letting the app catch configuration errors, even on a filtered upgrade.
+    if _LOGGING_RUNTIME.isdisjoint(changed):
+        return None
+
+    def version_of(name):
+        if name in sources:
+            path = _ctx().workspace / "src" / name
+        else:
+            path = _ctx().package_dir(staging, name, build_type)
+            if not path.exists():
+                return None
+        info = yaml.safe_load((path / "release.yaml").read_text(encoding="utf-8"))
+        if not isinstance(info, dict):
+            raise ValueError(f"Invalid release.yaml for {name}")
+        return Version(str(info.get("version", "")))
+
+    try:
+        core = None
+        for name, minimum in _LOGGING_CLIENTS.items():
+            if "raisin" not in changed and name not in changed:
+                continue
+            client = version_of(name)
+            if client is None:
+                continue
+            if core is None:
+                core = version_of("raisin")
+                if core is None:
+                    if require_core:
+                        return f"Cannot activate {name} without the required raisin core."
+                    return None
+            if (core >= Version("0.6.7")) != (client >= Version(minimum)):
+                return (
+                    f"Cannot combine raisin {core} with {name} {client}. "
+                    f"Update raisin to >=0.6.7 and {name} to >={minimum} together "
+                    "or keep both on the previous versions."
+                )
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        return f"Cannot verify fatal handler compatibility: {error}"
+    return None
+
+
 def _unusable_packages(install_base_path: Path, requested, build_type: str) -> list:
     """Requested packages that are not actually present in the live tree.
 
@@ -3322,6 +3374,7 @@ class PackageInstallTransaction:
         self.committed = False
         self.packages = {}
         self.metadata_packages = {}
+        self.selected_packages = {}
         self.resolved_sources = set()
         self.reports = {}
         self.upgrade = upgrade
@@ -3378,13 +3431,31 @@ class PackageInstallTransaction:
             }
         self.reports[key] = report
 
-    def commit(self) -> bool:
-        if self.staging is None:
-            return True
-        for build_type in self.packages.keys() | self.metadata_packages.keys():
+    def commit(self, *, source_packages=None) -> bool:
+        sources = self.resolved_sources if source_packages is None else source_packages
+        build_types = self.packages.keys() | self.metadata_packages.keys()
+        build_types.update(self.selected_packages)
+        for build_type in build_types:
             names = self.packages.get(build_type, set()) | self.metadata_packages.get(
                 build_type, set()
             )
+            # Only selected packages and their dependencies trigger a check. Setup may
+            # still use any active checkout as the other half of a core/app pair.
+            selected = names | self.selected_packages.get(build_type, set())
+            error = _logging_compatibility_error(
+                self.package_base, selected, build_type, sources
+            )
+            if not error and sources and names:
+                # The cached binary tree must also be safe when sources are disabled.
+                error = _logging_compatibility_error(self.package_base, names, build_type)
+                if error:
+                    error = f"Cached binaries are incompatible. {error}"
+            if error:
+                note_install_failure("unpack", "unpack_failed", error)
+                print(f"❌ {error}")
+                return False
+            if not names:
+                continue
             broken = _unusable_packages(self.staging, names, build_type)
             if broken:
                 note_install_failure(
@@ -3392,6 +3463,8 @@ class PackageInstallTransaction:
                 )
                 print(f"❌ Staged packages are unusable: {', '.join(broken)}.")
                 return False
+        if self.staging is None:
+            return True
         committed = install_tree.commit_version(self.release, self.version)
         if committed is None:
             note_install_failure("unpack", ERROR_UNKNOWN, "package tree commit failed")
@@ -3976,6 +4049,7 @@ class PreparedArchiveInstall:
     report_snapshot: bool
     #: The live generation the staged tree was cloned from, None if there was none.
     base: Optional[str] = None
+    filtered: bool = False
 
 
 def download_all_from_archive(
@@ -4322,6 +4396,7 @@ def download_all_from_archive(
         results=dict(results),
         report_snapshot=report_snapshot,
         base=base,
+        filtered=bool(package_filter),
     )
     if _defer_commit:
         # Everything up to the switch is done and nothing the robot runs has
@@ -4329,6 +4404,68 @@ def download_all_from_archive(
         # (`commit_prepared_install`), or discards (`discard_prepared_install`).
         return prepared
     return commit_prepared_install(prepared)
+
+
+def _archive_logging_error(prepared: PreparedArchiveInstall) -> Optional[str]:
+    """Check the staged runtime and the consumers affected by an archive switch."""
+    staging = prepared.staging
+    build = prepared.build_type
+    requested = prepared.requested
+    # A full replacement can remove a provider even if it is absent from the
+    # manifest. A filtered install only replaces explicitly selected packages.
+    changed = requested if prepared.filtered else requested | _LOGGING_RUNTIME
+    error = _logging_compatibility_error(staging, changed, build, require_core=True)
+    if error:
+        return error
+
+    # The robot switches a prepared tree without running the CLI resolver.
+    # Also check retained consumers when a runtime package is rolled back.
+    try:
+        consumers = set(requested)
+        if not _LOGGING_RUNTIME.isdisjoint(changed):
+            consumers.update(
+                entry.name for entry in staging.iterdir() if entry.is_dir()
+            )
+        versions = {}
+        for consumer in sorted(consumers):
+            path = _ctx().package_dir(staging, consumer, build) / "release.yaml"
+            if not path.is_file():
+                continue
+            # Read the staged declaration directly. The legacy extractor treats
+            # a non-list as empty, which can silently discard a version floor.
+            info = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if not isinstance(info, dict):
+                return f"Invalid release.yaml for {consumer}."
+            dependencies = info.get("dependencies")
+            if dependencies is None:
+                continue
+            if not isinstance(dependencies, list):
+                return f"Invalid dependencies for {consumer}."
+            for dependency in dependencies:
+                if not isinstance(dependency, str):
+                    return f"Invalid dependency for {consumer}."
+                match = re.fullmatch(r"\s*([a-zA-Z0-9_.-]+)\s*(.*?)\s*", dependency)
+                if not match or match[1] not in _LOGGING_RUNTIME:
+                    continue
+                name, constraint = match.groups()
+                if consumer not in requested and name not in changed:
+                    continue
+                if name not in versions:
+                    provider = _ctx().package_dir(staging, name, build) / "release.yaml"
+                    if not provider.is_file():
+                        return (
+                            f"{consumer} requires {dependency}, but {name} is missing."
+                        )
+                    manifest = yaml.safe_load(provider.read_text(encoding="utf-8"))
+                    if not isinstance(manifest, dict):
+                        return f"Invalid release.yaml for {name}."
+                    versions[name] = str(manifest.get("version", ""))
+                spec = parse_version_specifier(constraint)
+                if spec is None or not spec.contains(versions[name]):
+                    return f"{consumer} requires {dependency}, found {name} {versions[name]}."
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        return f"Cannot verify archive runtime dependencies: {error}"
+    return None
 
 
 def commit_prepared_install(prepared: "PreparedArchiveInstall") -> dict:
@@ -4365,6 +4502,13 @@ def commit_prepared_install(prepared: "PreparedArchiveInstall") -> dict:
             ERROR_UNKNOWN,
             f"prepared {archive_name} v{actual_version} is stale",
         )
+        return {}
+
+    error = _archive_logging_error(prepared)
+    if error:
+        note_install_failure("unpack", "unpack_failed", error)
+        print(f"❌ {error}")
+        discard_prepared_install(prepared)
         return {}
 
     # Moving the symlink is what makes an install real. If it did not move,
@@ -4837,4 +4981,3 @@ def _download_package_at_timestamp(
     except requests.RequestException as e:
         print(f"⚠️ OTA server unreachable: {e}")
         return None
-

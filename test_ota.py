@@ -2362,6 +2362,128 @@ class TestTransactionalArchiveInstall(unittest.TestCase):
                 "release", self.live, archive_version="2026.2.0", **kwargs
             )
 
+    def _write_release(self, base, name, version):
+        path = ota._ctx().package_dir(base, name, "release")
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "release.yaml").write_text(f"version: {version}\n", encoding="utf-8")
+
+    def test_fatal_handler_version_pairs(self):
+        for name, old, new in (
+            ("raisin_robot_packages", "0.1.28", "0.1.29"),
+            ("raisin_gui", "0.2.29", "0.2.30"),
+        ):
+            for core, client, compatible in (
+                ("0.6.6", old, True),
+                ("0.6.6", new, False),
+                ("0.6.7", old, False),
+                ("0.6.7", new, True),
+            ):
+                with self.subTest(name=name, core=core, client=client):
+                    base = self.release / name
+                    self._write_release(base, "raisin", core)
+                    self._write_release(base, name, client)
+                    for changed in ({"raisin"}, {name}, {"raisin", name}):
+                        error = ota._logging_compatibility_error(base, changed, "release")
+                        self.assertEqual(error is None, compatible, error)
+
+    def test_core_only_install_needs_no_robot_or_gui(self):
+        self._write_release(self.live, "raisin", "0.6.7")
+        self.assertIsNone(ota._logging_compatibility_error(self.live, {"raisin"}, "release"))
+
+    def test_package_transaction_rejects_old_robot_and_new_core(self):
+        with ota.PackageInstallTransaction(self.live) as tx:
+            base = tx.stage()
+            self._write_release(base, "raisin", "0.6.7")
+            self._write_release(base, "raisin_robot_packages", "0.1.28")
+            tx.record_package("raisin", "release")
+            self.assertFalse(tx.commit())
+        self.assertFalse(self.live.is_symlink())
+
+    def test_staged_core_also_checks_selected_robot_source(self):
+        source = Path(self._tmp.name) / "src" / "raisin_robot_packages"
+        source.mkdir(parents=True)
+        (source / "release.yaml").write_text("version: 0.1.28\n", encoding="utf-8")
+        with ota.PackageInstallTransaction(self.live) as tx:
+            self._write_release(tx.stage(), "raisin", "0.6.7")
+            tx.record_package("raisin", "release")
+            tx.resolved_sources.add("raisin_robot_packages")
+            self.assertFalse(tx.commit())
+
+    def test_unknown_client_version_blocks_the_core_switch(self):
+        self._write_release(self.live, "raisin", "0.6.7")
+        self._write_release(self.live, "raisin_gui", "unknown")
+        error = ota._logging_compatibility_error(self.live, {"raisin"}, "release")
+        self.assertIsNotNone(error)
+        self.assertIsNone(ota._logging_compatibility_error(self.live, {"unrelated"}, "release"))
+
+    def test_filtered_messages_leave_an_unrelated_mixed_pair_untouched(self):
+        self.assertTrue(self._run({"pkg1", "pkg2"}))
+        self._write_release(self.live, "raisin", "0.6.7")
+        self._write_release(self.live, "raisin_gui", "0.2.29")
+        self.MANIFEST = (
+            [dict(self.MANIFEST[0][0], packageName="messages", tagName="0.1.0")],
+            "arch-2",
+            "2026.3.0",
+        )
+        self.assertIn("messages", self._run({"messages"}, package_filter=["messages"]))
+        self.assertEqual(install_tree.current_version(self.release), "2026.3.0")
+        for name, version in (("raisin", "0.6.7"), ("raisin_gui", "0.2.29")):
+            path = ota._ctx().package_dir(self.live, name, "release")
+            self.assertEqual((path / "release.yaml").read_text().strip(), f"version: {version}")
+
+    def test_filtered_gui_needs_a_core(self):
+        self.assertTrue(self._run({"pkg1", "pkg2"}))
+        self.MANIFEST = (
+            [dict(self.MANIFEST[0][0], packageName="raisin_gui", tagName="0.2.30")],
+            "arch-2",
+            "2026.3.0",
+        )
+        self.assertEqual(self._run({"raisin_gui"}, package_filter=["raisin_gui"]), {})
+        self.assertEqual(install_tree.current_version(self.release), "2026.2.0")
+
+    def test_filtered_core_upgrade_keeps_previous_gui_tree_active(self):
+        self.assertTrue(self._run({"pkg1", "pkg2"}))
+        self._write_release(self.live, "raisin_gui", "0.2.29")
+        self.MANIFEST = (
+            [dict(self.MANIFEST[0][0], packageName="raisin", tagName="0.6.7")],
+            "arch-2",
+            "2026.3.0",
+        )
+        self.assertEqual(self._run({"raisin"}, package_filter=["raisin"]), {})
+        self.assertEqual(install_tree.current_version(self.release), "2026.2.0")
+
+    def _install_core_archive(self):
+        self.MANIFEST = (
+            [dict(self.MANIFEST[0][0], packageName="raisin", tagName="0.6.6")],
+            "arch-1",
+            "2026.2.0",
+        )
+        self.assertIn("raisin", self._run({"raisin"}))
+
+    def test_archive_cannot_drop_the_core_required_by_a_new_robot(self):
+        self._install_core_archive()
+        self.MANIFEST = (
+            [dict(self.MANIFEST[0][0], packageName="raisin_robot_packages", tagName="0.1.29")],
+            "arch-2",
+            "2026.3.0",
+        )
+        self.assertEqual(self._run({"raisin_robot_packages"}), {})
+        self.assertEqual(install_tree.current_version(self.release), "2026.2.0")
+        self.assertTrue(ota._ctx().package_dir(self.live, "raisin", "release").is_dir())
+
+    def test_archive_cannot_orphan_a_manually_installed_robot(self):
+        self._install_core_archive()
+        self._write_release(self.live, "raisin_robot_packages", "0.1.28")
+        self.MANIFEST = (
+            [dict(self.MANIFEST[0][0], packageName="messages", tagName="0.1.0")],
+            "arch-2",
+            "2026.3.0",
+        )
+        self.assertEqual(self._run({"messages"}), {})
+        self.assertEqual(install_tree.current_version(self.release), "2026.2.0")
+        for name in ("raisin", "raisin_robot_packages"):
+            self.assertTrue(ota._ctx().package_dir(self.live, name, "release").is_dir())
+
     def test_complete_install_commits_and_goes_live(self):
         results = self._run({"pkg1", "pkg2"})
 
