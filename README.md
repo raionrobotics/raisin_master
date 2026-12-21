@@ -234,6 +234,29 @@ raisin install raisin_network --type debug --archive-name team-robot --archive-v
 >
 > If neither resolves, required OTA downloads fail and the previous package tree remains active. Each fallback prints a warning. Pass `--tag <name>` to override (e.g. `beta`), or `--tag none` to skip the tag and use the legacy latest-by-time selection on OTA. Explicit tag/archive/timestamp selection refreshes binaries while retaining active sources.
 
+#### Logging compatibility when upgrading to Raisin 0.6.7
+
+Upgrade the installer on the deployment machine and the OTA client on each robot first.
+Select matching versions of the installed components in a single transaction. Raisin 0.6.7
+requires robot packages 0.1.29 or later and GUI 0.2.30 or later when present.
+Roll these components back together. A bridge-only installation needs neither application.
+
+If you have both evaluation and test plugins at 0.0.4, explicitly refresh them from a channel
+containing 0.0.5 or later. Reusing the older manifests pins the common libraries to 0.1.2.
+The following example assumes that the stable channel contains the matching packages.
+
+```bash
+raisin install raisin_eval_plugin raisin_test_plugin --upgrade --tag stable
+```
+
+Include any other installed components that need upgrading in the same command.
+For a source build, update active checkouts too. Setup prioritizes them over cached packages.
+When activating new binaries, the cached core and apps must also work together without those
+checkouts. If an older cached core blocks a compatible app upgrade, temporarily exclude the
+corresponding checkouts via `repos_to_ignore`, upgrade the cached core and installed apps
+together, then restore the checkout selection. Installing unrelated packages does not
+validate unselected source pairs.
+
 ### 6. Install Package Dependencies
 
 Run the package dependency installer to install package-specific dependencies (e.g., vcpkg packages, ROS packages, custom libraries).
