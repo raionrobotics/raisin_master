@@ -20,7 +20,6 @@ import yaml
 from commands import globals as g
 from commands.cmake_definitions import cmake_definition_args
 from commands.utils import (
-    delete_directory,
     is_qemu_emulated,
     get_build_jobs,
     get_default_portable_march,
@@ -252,20 +251,13 @@ def _build_package(
     raisin_march = _get_publish_march()
     extra_cmake_args = cmake_definition_args(cmake_defines)
 
-    # Clean stale build directory to prevent cached cmake paths from
-    # interfering (e.g., system zstd vs install/ zstd).
-    delete_directory(build_dir)
-
-    # Clean the install tree too: it is what the archive contains, so a file
-    # the package no longer installs must not survive from an earlier publish.
-    delete_directory(install_dir)
-
     print(f"\n--- Setting up build for '{target}' ---")
     setup(
         package_name=target,
         package_source_dir=target_dir,
         build_type=build_type,
         build_dir=str(build_dir),
+        clean_build_dir=True,
         build_test_enabled=False,
         raisin_march=raisin_march,
     )

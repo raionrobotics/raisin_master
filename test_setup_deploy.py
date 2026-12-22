@@ -6,13 +6,15 @@ each deployed package's generated headers are collected for that build.
 """
 
 import inspect
+import os
 import sys
 import tempfile
 import unittest
 import zipfile
-from contextlib import chdir
 from unittest.mock import patch
 from pathlib import Path
+
+import click
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -25,6 +27,8 @@ class TestSetupDeploy(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.root)
         for name, value in (
             ("vcpkg_dependencies", set()),
             ("os_type", "ubuntu"),
@@ -42,10 +46,196 @@ class TestSetupDeploy(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def an_installed_package(self, name, files):
+    def test_duplicate_packages_require_an_explicit_provider_before_copy(self):
+        for repo in ("bundled", "standalone"):
+            package = self.root / "src" / repo / "recorder"
+            (package / "scripts").mkdir(parents=True)
+            (package / "CMakeLists.txt").touch()
+            (package / "scripts" / repo).touch()
+
+        for roots in (["src/bundled", "src/standalone"], ["src/standalone", "src/bundled"]):
+            with self.assertRaisesRegex(click.ClickException, "Duplicate CMake package 'recorder'"):
+                cli_setup.find_project_directories(roots, "install")
+            self.assertFalse((self.root / "install/scripts").exists())
+
+        with (
+            patch.object(cli_setup, "check_supported_architecture"),
+            patch.object(cli_setup, "guard_src_repo_lfs_assets"),
+            patch.object(cli_setup, "get_packages_to_ignore", return_value=[]),
+            patch.object(cli_setup, "delete_directory") as delete,
+            self.assertRaisesRegex(click.ClickException, "Duplicate CMake package"),
+        ):
+            cli_setup.setup()
+        delete.assert_not_called()
+
+        found = cli_setup.find_project_directories(
+            ["src"], "install", packages_to_ignore=["bundled/recorder"]
+        )
+        self.assertEqual(found, [str(self.root / "src/standalone/recorder")])
+        scripts = self.root / "install/scripts/recorder/scripts"
+        self.assertEqual(list(scripts.iterdir()), [scripts / "standalone"])
+        self.assertFalse(cli_setup.find_project_directories(["src"], "install", ["recorder"]))
+
+    def test_different_folders_with_the_same_cmake_target_fail_before_cleanup(self):
+        sample = "EE200_RT_Gimbal/firmware/GimbalHat/rpi_firmware_sample"
+        plugin = "raisin_plugin/raisin_gimbal_plugin"
+        for name in (sample, plugin):
+            root = self.root / "src" / name
+            root.mkdir(parents=True)
+            (root / "CMakeLists.txt").write_text(
+                'project("raisin_gimbal_plugin")\nadd_library(${PROJECT_NAME} SHARED a.cpp)\n'
+            )
+        with (
+            patch.object(cli_setup, "check_supported_architecture"),
+            patch.object(cli_setup, "guard_src_repo_lfs_assets"),
+            patch.object(cli_setup, "get_packages_to_ignore", return_value=[]),
+            patch.object(cli_setup, "delete_directory") as delete,
+            self.assertRaisesRegex(click.ClickException, "raisin_gimbal_plugin"),
+        ):
+            cli_setup.setup()
+        delete.assert_not_called()
+        for keep, skip in ((sample, plugin), (plugin, sample)):
+            found = cli_setup.find_project_directories(["src"], None, [skip])
+            self.assertEqual(found, [str(self.root / "src" / keep)])
+
+    def run_host_setup(self, ignored=(), targets=()):
+        (self.root / "templates").mkdir(exist_ok=True)
+        (self.root / "templates/CMakeLists.txt").write_text("@@SUB_PROJECT@@")
+        (self.root / "templates/raisin_serialization_base.hpp").touch()
+        with (
+            patch.object(g, "build_pattern", []),
+            patch.object(cli_setup, "get_packages_to_ignore", return_value=ignored),
+            patch.object(cli_setup, "check_supported_architecture"),
+            patch.object(cli_setup, "guard_src_repo_lfs_assets"),
+            patch.object(cli_setup, "get_commit_hash", return_value=None),
+            patch.object(cli_setup, "generate_vcpkg_json"),
+            patch.object(click, "confirm", return_value=False),
+        ):
+            cli_setup.setup_command.main(args=list(targets), standalone_mode=False)
+        return (self.root / "CMakeLists.txt").read_text()
+
+    def test_dependency_guard_respects_the_excluded_gimbal_path(self):
+        sample = "EE200_RT_Gimbal/firmware/GimbalHat/rpi_firmware_sample"
+        production = "raisin_plugin/raisin_gimbal_plugin"
+        for name in (sample, production, "raisin/raisin_parameter"):
+            root = self.root / "src" / name
+            root.mkdir(parents=True)
+            (root / "CMakeLists.txt").write_text(
+                "raisin_find_package(raisin_parameter REQUIRED)" if name == sample else ""
+            )
+        cmake = self.run_host_setup(ignored=[sample])
+        self.assertNotIn(sample, cmake)
+        self.assertIn(production, cmake)
+
+        markers = [self.root / folder / "previous" for folder in ("generated", "install")]
+        for marker in markers:
+            marker.touch()
+        with self.assertRaises(SystemExit):
+            self.run_host_setup(ignored=[production])
+        for marker in markers:
+            self.assertTrue(marker.is_file())
+
+    def test_only_built_plugins_override_the_binary_and_its_resources(self):
+        plugin = "raisin_mcap_recorder_plugin"
+        source = self.root / "src/raisin_plugin" / plugin
+        (source / "config").mkdir(parents=True)
+        (source / "config/settings").write_text("source")
+        (source / "CMakeLists.txt").touch()
+        for name in ("gui", "robot"):
+            root = source.parent / name
+            root.mkdir()
+            (root / "CMakeLists.txt").write_text(
+                f"raisin_find_package({plugin} REQUIRED)" if name == "robot" else ""
+            )
+        lib, exe = f"lib/lib{plugin}.so", f"bin/{plugin}_process"
+        settings = f"config/{plugin}/config/settings"
+        self.an_installed_package("raisin_mcap_recorder", {
+            lib: "binary", exe: "binary", settings: "binary",
+        })
+        prefix = self.root / "install"
+        (source.parent / "RAISIN_BUILD_TARGETS.yaml").write_text("desktop: [gui, optional_*]\n")
+        self.assertNotIn(plugin, self.run_host_setup(targets=["desktop"]))
+        self.assertNotIn(plugin, self.run_host_setup(targets=["gui"]))
+        for path in (lib, exe, settings):
+            self.assertEqual((prefix / path).read_text(), "binary")
+        self.assertIn(plugin, self.run_host_setup(targets=["robot"]))
+        self.assertEqual((prefix / settings).read_text(), "source")
+        for path in (lib, exe):
+            self.assertFalse((prefix / path).exists())
+
+    def test_multiple_targets_include_packages_after_a_repository_name(self):
+        for path in ("ui/gui", "network/ui", "network/client", "recorder/plugin"):
+            root = self.root / "src" / path
+            root.mkdir(parents=True)
+            (root / "CMakeLists.txt").touch()
+        cmake = self.run_host_setup(targets=["ui", "client"])
+        self.assertIn("ui/gui", cmake)
+        self.assertIn("network/client", cmake)
+        self.assertNotIn("recorder/plugin", cmake)
+        self.assertNotIn("network/ui", cmake)
+        with self.assertRaisesRegex(click.ClickException, "typo"):
+            self.run_host_setup(targets=["ui", "typo"])
+
+    def test_pure_cmake_target_is_valid_without_a_host_project(self):
+        root = self.root / "src/third_party/raisim"
+        root.mkdir(parents=True)
+        (root / "CMakeLists.txt").touch()
+        (root.parent / "release.yaml").write_text("version: 1.0.0\npure_cmake: [raisim]\n")
+        with patch.object(cli_setup, "build_pure_cmake_projects", return_value=["raisim"]) as build:
+            self.assertNotIn("add_subdirectory", self.run_host_setup(targets=["raisim"]))
+            self.assertEqual(build.call_args.kwargs["projects"][0][1], "raisim")
+
+    def test_publish_checks_shared_headers_before_cleaning_outputs(self):
+        from commands import publish
+
+        target = self.root / "src/app"
+        target.mkdir(parents=True)
+        (target / "CMakeLists.txt").touch()
+        header = "include/raisin_util/message.hpp"
+        self.an_installed_package("raisin", {header: "RNINFO"})
+        self.an_installed_package("raisin", {header: "RSINFO"}, build="debug")
+        paths = publish._get_paths("app", "release")
+        for key in ("build_dir", "install_dir"):
+            paths[key].mkdir(parents=True)
+            (paths[key] / "previous").touch()
+        with (
+            patch.object(cli_setup, "check_supported_architecture"),
+            patch.object(cli_setup, "get_packages_to_ignore", return_value=[]),
+            patch.object(cli_setup, "guard_src_repo_lfs_assets"),
+            self.assertRaisesRegex(click.ClickException, "message.hpp"),
+        ):
+            publish._build_package("app", "release", paths)
+        for key in ("build_dir", "install_dir"):
+            self.assertTrue((paths[key] / "previous").is_file())
+
+    def test_unknown_target_is_rejected_before_cleanup(self):
+        with (
+            patch.object(cli_setup, "delete_directory") as delete,
+            self.assertRaisesRegex(click.ClickException, "missing_plugin"),
+        ):
+            self.run_host_setup(targets=["missing_plugin"])
+        delete.assert_not_called()
+
+    def test_incompatible_builds_are_rejected_before_cleaning_the_workspace(self):
+        plugin = "raisin_mcap_recorder_plugin"
+        header = f"include/{plugin}/plugin.hpp"
+        self.an_installed_package("raisin_mcap_recorder", {
+            f"lib/lib{plugin}.so": "release", header: "dedicated",
+        })
+        self.an_installed_package("raisin_plugin", {
+            f"lib/lib{plugin}_debug_build.so": "debug", header: "bundle",
+        }, build="debug")
+        with (
+            patch.object(cli_setup, "delete_directory") as delete,
+            self.assertRaisesRegex(click.ClickException, plugin),
+        ):
+            self.run_host_setup()
+        delete.assert_not_called()
+
+    def an_installed_package(self, name, files, build="release"):
         d = (
             self.root / "release" / "install" / name
-            / g.os_type / g.os_version / g.architecture / "release"
+            / g.os_type / g.os_version / g.architecture / build
         )
         for relative, content in files.items():
             path = d / relative
@@ -54,6 +244,22 @@ class TestSetupDeploy(unittest.TestCase):
 
     def a_src_checkout(self, name):
         (self.root / "src" / name).mkdir(parents=True)
+
+    def test_source_recorder_keeps_the_rest_of_the_binary_bundle(self):
+        plugin = "raisin_mcap_recorder_plugin"
+        self.a_src_checkout("raisin_mcap_recorder")
+        self.an_installed_package("raisin_plugin", {
+            f"lib/lib{plugin}.so": "old",
+            f"config/{plugin}/config/params.yaml": "old",
+            "lib/libraisin_outbox_client.so": "keep",
+            "lib/libraisin_mcap_recorder_protocol.so": "keep",
+        })
+        cli_setup.deploy_install_packages({plugin})
+        prefix = self.root / "install"
+        self.assertFalse((prefix / f"lib/lib{plugin}.so").exists())
+        self.assertFalse((prefix / "config" / plugin).exists())
+        self.assertTrue((prefix / "lib/libraisin_outbox_client.so").is_file())
+        self.assertTrue((prefix / "lib/libraisin_mcap_recorder_protocol.so").is_file())
 
     def test_a_package_with_a_src_checkout_is_not_deployed(self):
         self.an_installed_package("raisin", {"lib/libraisin.so": "binary"})
@@ -155,11 +361,10 @@ class TestSetupDeploy(unittest.TestCase):
                 patch.object(cli_setup, "get_commit_hash", return_value=None), \
                 patch.object(cli_setup, "collect_src_vcpkg_dependencies"), \
                 patch.object(cli_setup, "generate_vcpkg_json"):
-            with chdir(self.root):
-                projects = cli_setup.setup(
-                    package_name="raisin_ros2_messages", build_type="release",
-                    **({"package_source_dir": source_repo} if nested else {}),
-                )
+            projects = cli_setup.setup(
+                package_name="raisin_ros2_messages", build_type="release",
+                **({"package_source_dir": source_repo} if nested else {}),
+            )
 
         packaged = (
             self.root / "release" / "install" / "raisin_ros2_messages" / "ubuntu"
@@ -229,8 +434,7 @@ class TestSetupDeploy(unittest.TestCase):
                 patch.object(cli_setup, "get_commit_hash", return_value=None), \
                 patch.object(cli_setup, "collect_src_vcpkg_dependencies"), \
                 patch.object(cli_setup, "generate_vcpkg_json"):
-            with chdir(self.root):
-                cli_setup.setup(package_name="raisin", build_type="release")
+            cli_setup.setup(package_name="raisin", build_type="release")
 
         generated = self.root / "generated" / "include"
         self.assertTrue((generated / "std_msgs" / "msg" / "header.hpp").is_file())
@@ -274,11 +478,10 @@ class TestSetupDeploy(unittest.TestCase):
                 patch.object(cli_setup, "get_commit_hash", return_value=None), \
                 patch.object(cli_setup, "collect_src_vcpkg_dependencies"), \
                 patch.object(cli_setup, "generate_vcpkg_json"):
-            with chdir(self.root):
-                cli_setup.setup(
-                    package_name=package_name, build_type="release",
-                    build_dir=str(self.root / "release" / "build" / package_name / "release"),
-                )
+            cli_setup.setup(
+                package_name=package_name, build_type="release",
+                build_dir=str(self.root / "release" / "build" / package_name / "release"),
+            )
         installed = (
             self.root / "release" / "install" / package_name / "ubuntu" / "24.04" / "x86_64"
             / "release" / "generated" / "include"

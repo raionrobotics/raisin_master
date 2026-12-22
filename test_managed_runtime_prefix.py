@@ -109,6 +109,25 @@ def populate(lab, **changes):
     return runtime.populate_marked(lab.context, **options)
 
 
+@pytest.mark.parametrize("plugin,owner,bundle", [
+    ("raisin_mcap_recorder_plugin", "raisin_mcap_recorder", "raisin_plugin"),
+    ("raisin_locomotion_eval_plugin", "raisin_eval_plugin", "raisin_test_plugin"),
+])
+def test_marked_prefix_uses_the_dedicated_plugin_and_its_settings(marked, plugin, owner, bundle):
+    lib = f"lib/lib{plugin}_debug_build.so"
+    config = f"config/{plugin}/config/params.yaml"
+    for name in (bundle, owner):
+        package = marked.context.package_dir(marked.selected, name, "debug")
+        write(package, lib, name.encode())
+        write(package, config, name.encode())
+    extra = marked.context.package_dir(marked.selected, bundle, "debug")
+    write(extra, "lib/libraisin_outbox_client.so")
+    populate(marked, build_type="debug")
+    assert (marked.prefix / lib).read_text() == owner
+    assert (marked.prefix / config).read_text() == owner
+    assert (marked.prefix / "lib/libraisin_outbox_client.so").is_file()
+
+
 def test_exact_plan_budget_counts_unique_discovery_paths_not_snapshot_facts(marked, monkeypatch):
     assert runtime.MANAGED_PREFIX_MAX_ENTRIES == 65536
     expected = {marked.workspace, marked.workspace / "release",

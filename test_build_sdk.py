@@ -252,6 +252,21 @@ class SdkDependenciesTest(unittest.TestCase):
         with self.assertRaisesRegex(tc.TargetConfigError, "requires active source"):
             self.prepare(ignored_repos=("raisin",))
 
+    def test_excluding_a_required_sdk_path_preserves_existing_outputs(self):
+        self.add_source()
+        marker = self.target.install_dir() / "raisin_sdk.json"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("previous SDK")
+        for path, package in (
+            ("raisin_ros2_messages/messages/std_msgs", "std_msgs"),
+            ("raisin_ros2_messages/messages", "std_msgs"),
+            ("raisin/raisin_network", "raisin_network"),
+        ):
+            with self.subTest(path=path), patch("commands.setup.get_packages_to_ignore", return_value=[path]):
+                with self.assertRaisesRegex(tc.TargetConfigError, package):
+                    self.prepare()
+                self.assertEqual(marker.read_text(), "previous SDK")
+
     def test_incomplete_message_source_is_rejected_before_deployment(self):
         (self.root / "src/raisin_ros2_messages").mkdir()
         with self.assertRaisesRegex(tc.TargetConfigError, "std_msgs"):
@@ -1007,7 +1022,12 @@ class InstalledSdkTest(unittest.TestCase):
         from packaging.version import Version
 
         shared = Version(self.metadata["sdk"]["version"]) >= Version("0.6.7")
-        self.assertEqual((self.prefix / "lib/libraisin_util.so").is_file(), shared)
+        debug = self.metadata["target"]["build_type"].lower() == "debug"
+        library = "libraisin_util_debug_build.so" if debug else "libraisin_util.so"
+        installed = {p.name for p in (self.prefix / "lib").glob("libraisin_util*.so")}
+        self.assertEqual(installed, {library} if shared else set())
+        config = self.prefix / "lib/cmake/raisin_util/raisin_utilConfig.cmake"
+        self.assertEqual(config.is_file(), shared)
         self.assertEqual("raisin_util" in self.metadata["packages"], shared)
         headers = self.prefix / "include/raisin_util"
         expected = {"time.hpp", "simulated_time.hpp"}

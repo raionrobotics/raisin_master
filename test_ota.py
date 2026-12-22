@@ -5429,18 +5429,35 @@ class TestPublishArchivesOnlyThisBuild(unittest.TestCase):
     """
 
     @patch("commands.publish._get_publish_march", return_value="")
-    @patch("commands.publish.setup")
-    def test_files_from_an_earlier_publish_are_not_archived(self, _setup, _march):
-        from commands.publish import _build_package
+    def test_files_from_an_earlier_publish_are_not_archived(self, _march):
+        from commands.publish import _build_package, _get_paths
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        # Setup now owns cleanup so a rejected deployment leaves the previous tree intact.
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.multiple(g, script_directory=tmpdir, generated_dir="", build_pattern=[],
+                           os_type="ubuntu", os_version="24.04", architecture="x86_64",
+                           vcpkg_dependencies=set()),
+            patch("commands.setup.check_supported_architecture"),
+            patch("commands.setup.guard_src_repo_lfs_assets"),
+            patch("commands.setup.get_commit_hash", return_value=None),
+            patch("commands.setup.generate_vcpkg_json"),
+        ):
             root = Path(tmpdir)
+            (root / "configuration_setting.yaml").write_text("user_type: devel\n")
+            (root / "templates").mkdir()
+            (root / "templates/CMakeLists.txt").write_text("@@SUB_PROJECT@@")
+            (root / "templates/raisin_serialization_base.hpp").touch()
             target = root / "src" / "mypkg"
             (target / "deps").mkdir(parents=True)
             (target / "release.yaml").write_text("version: 1.0.0\n")
             (target / "deps" / "apt.txt").write_text("libfoo-dev\n")
 
-            install_dir = root / "release" / "install" / "mypkg" / "release"
+            paths = _get_paths("mypkg", "release")
+            install_dir = paths["install_dir"]
+            paths["build_dir"].mkdir(parents=True)
+            old_cache = paths["build_dir"] / "CMakeCache.txt"
+            old_cache.write_text("old")
             (install_dir / "lib").mkdir(parents=True)
             (install_dir / "deps").mkdir()
             (install_dir / "lib" / "libold.so").write_text("old")
@@ -5450,16 +5467,12 @@ class TestPublishArchivesOnlyThisBuild(unittest.TestCase):
                 (install_dir / "lib").mkdir(parents=True, exist_ok=True)
                 (install_dir / "lib" / "libnew.so").write_text("new")
 
-            paths = {
-                "target_dir": target,
-                "install_dir": install_dir,
-                "build_dir": root / "release" / "build" / "mypkg" / "release",
-            }
             with patch("commands.publish._build_linux", side_effect=cmake_install), patch(
                 "commands.publish._build_windows", side_effect=cmake_install
             ):
                 self.assertTrue(_build_package("mypkg", "release", paths))
 
+            self.assertFalse(old_cache.exists())
             self.assertTrue((install_dir / "lib" / "libnew.so").is_file())
             self.assertTrue((install_dir / "deps" / "apt.txt").is_file())
             self.assertFalse((install_dir / "lib" / "libold.so").exists())
