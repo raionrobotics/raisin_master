@@ -240,19 +240,19 @@ raisin install raisin_network --type debug --archive-name team-robot --archive-v
 >
 > If neither resolves, required OTA downloads fail and the previous package tree remains active. Each fallback prints a warning. Pass `--tag <name>` to override (e.g. `beta`), or `--tag none` to skip the tag and use the legacy latest-by-time selection on OTA. Explicit tag/archive/timestamp selection refreshes binaries while retaining active sources.
 
-#### Logging compatibility when upgrading to Raisin 0.6.7
+#### Logging compatibility when upgrading to Raisin 0.6.8
 
 Upgrade the installer on the deployment machine and the OTA client on each robot first.
-Select matching versions of the installed components in a single transaction. Raisin 0.6.7
-requires robot packages 0.1.29 or later and GUI 0.2.30 or later when present.
+Select matching versions of the installed components in a single transaction. Raisin 0.6.8
+requires robot packages 0.1.30 or later and GUI 0.2.31 or later when present.
 Roll these components back together. A bridge-only installation needs neither application.
 
 Filtered OTA updates and individual package downloads check the selected consumer's
 requirements for the core, GUI, robot packages and `raisin_third_party_common`
 before activation. Changing one of these providers also checks retained binaries
 that depend on it. Use one comparison per published dependency,
-for example `dependencies: [raisin>=0.6.7]`. When reading a local YAML flow list,
-quote a compound constraint such as `["raisin>=0.6.7,<0.7"]` so the comma stays
+for example `dependencies: [raisin>=0.6.8]`. When reading a local YAML flow list,
+quote a compound constraint such as `["raisin>=0.6.8,<0.7"]` so the comma stays
 inside the requirement. A comparison without a package name stops activation. A local source can provide a missing dependency for
 development, but an existing cached binary must also satisfy the new requirements.
 
@@ -392,7 +392,7 @@ raisin publish raisin_network --type debug
 Build an SDK for use by other projects. Currently supports Android.
 
 The Android Lite build uses the version in `src/raisin/release.yaml`. Up to 0.6.6
-it uses logging from `raisin_compat` and copies the time headers. From 0.6.7 it
+it uses logging from `raisin_compat` and copies the time headers. From 0.6.8 it
 packages `libraisin_util.so` and the public logging and time headers. The two
 profiles install to separate SDK directories.
 

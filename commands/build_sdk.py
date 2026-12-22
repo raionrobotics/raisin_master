@@ -67,7 +67,7 @@ def read_sdk_version(script_directory: str) -> str:
 def android_target_for_core(target: TargetConfig, version: str) -> TargetConfig:
     """Older Lite builds provide logging in raisin_compat and need only time headers."""
     try:
-        if Version(version) >= Version("0.6.7"):
+        if Version(version) >= Version("0.6.8"):
             return target
     except InvalidVersion as error:
         raise TargetConfigError(f"invalid raisin SDK version: {version}") from error

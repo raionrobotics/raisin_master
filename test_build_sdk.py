@@ -91,13 +91,13 @@ class BuildSdkCommandTest(unittest.TestCase):
         from commands.build_sdk import android_target_for_core
 
         current = tc.resolve_android_target(ndk=str(self.ndk))
-        for version in ("0.6.4", "0.6.6"):
+        for version in ("0.6.4", "0.6.6", "0.6.7"):
             legacy = android_target_for_core(current, version)
             self.assertNotIn("raisin_util", legacy.packages)
             self.assertIn("raisin_util/time.hpp", legacy.extra_headers)
             self.assertNotEqual(current.install_dir(), legacy.install_dir())
         self.assertIn("raisin_util", current.packages)
-        for version in ("0.6.7", "0.6.10"):
+        for version in ("0.6.8", "0.6.10"):
             self.assertEqual(android_target_for_core(current, version), current)
         with self.assertRaises(tc.TargetConfigError):
             android_target_for_core(current, "bad-version")
@@ -1021,7 +1021,7 @@ class InstalledSdkTest(unittest.TestCase):
             self.skipTest("requires a Lite SDK")
         from packaging.version import Version
 
-        shared = Version(self.metadata["sdk"]["version"]) >= Version("0.6.7")
+        shared = Version(self.metadata["sdk"]["version"]) >= Version("0.6.8")
         debug = self.metadata["target"]["build_type"].lower() == "debug"
         library = "libraisin_util_debug_build.so" if debug else "libraisin_util.so"
         installed = {p.name for p in (self.prefix / "lib").glob("libraisin_util*.so")}

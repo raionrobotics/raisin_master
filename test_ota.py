@@ -2369,14 +2369,14 @@ class TestTransactionalArchiveInstall(unittest.TestCase):
 
     def test_fatal_handler_version_pairs(self):
         for name, old, new in (
-            ("raisin_robot_packages", "0.1.28", "0.1.29"),
-            ("raisin_gui", "0.2.29", "0.2.30"),
+            ("raisin_robot_packages", "0.1.29", "0.1.30"),
+            ("raisin_gui", "0.2.30", "0.2.31"),
         ):
             for core, client, compatible in (
-                ("0.6.6", old, True),
-                ("0.6.6", new, False),
-                ("0.6.7", old, False),
-                ("0.6.7", new, True),
+                ("0.6.7", old, True),
+                ("0.6.7", new, False),
+                ("0.6.8", old, False),
+                ("0.6.8", new, True),
             ):
                 with self.subTest(name=name, core=core, client=client):
                     base = self.release / name
@@ -2387,14 +2387,14 @@ class TestTransactionalArchiveInstall(unittest.TestCase):
                         self.assertEqual(error is None, compatible, error)
 
     def test_core_only_install_needs_no_robot_or_gui(self):
-        self._write_release(self.live, "raisin", "0.6.7")
+        self._write_release(self.live, "raisin", "0.6.8")
         self.assertIsNone(ota._logging_compatibility_error(self.live, {"raisin"}, "release"))
 
     def test_package_transaction_rejects_old_robot_and_new_core(self):
         with ota.PackageInstallTransaction(self.live) as tx:
             base = tx.stage()
-            self._write_release(base, "raisin", "0.6.7")
-            self._write_release(base, "raisin_robot_packages", "0.1.28")
+            self._write_release(base, "raisin", "0.6.8")
+            self._write_release(base, "raisin_robot_packages", "0.1.29")
             tx.record_package("raisin", "release")
             self.assertFalse(tx.commit())
         self.assertFalse(self.live.is_symlink())
@@ -2402,15 +2402,15 @@ class TestTransactionalArchiveInstall(unittest.TestCase):
     def test_staged_core_also_checks_selected_robot_source(self):
         source = Path(self._tmp.name) / "src" / "raisin_robot_packages"
         source.mkdir(parents=True)
-        (source / "release.yaml").write_text("version: 0.1.28\n", encoding="utf-8")
+        (source / "release.yaml").write_text("version: 0.1.29\n", encoding="utf-8")
         with ota.PackageInstallTransaction(self.live) as tx:
-            self._write_release(tx.stage(), "raisin", "0.6.7")
+            self._write_release(tx.stage(), "raisin", "0.6.8")
             tx.record_package("raisin", "release")
             tx.resolved_sources.add("raisin_robot_packages")
             self.assertFalse(tx.commit())
 
     def test_unknown_client_version_blocks_the_core_switch(self):
-        self._write_release(self.live, "raisin", "0.6.7")
+        self._write_release(self.live, "raisin", "0.6.8")
         self._write_release(self.live, "raisin_gui", "unknown")
         error = ota._logging_compatibility_error(self.live, {"raisin"}, "release")
         self.assertIsNotNone(error)
@@ -2418,8 +2418,8 @@ class TestTransactionalArchiveInstall(unittest.TestCase):
 
     def test_filtered_messages_leave_an_unrelated_mixed_pair_untouched(self):
         self.assertTrue(self._run({"pkg1", "pkg2"}))
-        self._write_release(self.live, "raisin", "0.6.7")
-        self._write_release(self.live, "raisin_gui", "0.2.29")
+        self._write_release(self.live, "raisin", "0.6.8")
+        self._write_release(self.live, "raisin_gui", "0.2.30")
         self.MANIFEST = (
             [dict(self.MANIFEST[0][0], packageName="messages", tagName="0.1.0")],
             "arch-2",
@@ -2427,14 +2427,14 @@ class TestTransactionalArchiveInstall(unittest.TestCase):
         )
         self.assertIn("messages", self._run({"messages"}, package_filter=["messages"]))
         self.assertEqual(install_tree.current_version(self.release), "2026.3.0")
-        for name, version in (("raisin", "0.6.7"), ("raisin_gui", "0.2.29")):
+        for name, version in (("raisin", "0.6.8"), ("raisin_gui", "0.2.30")):
             path = ota._ctx().package_dir(self.live, name, "release")
             self.assertEqual((path / "release.yaml").read_text().strip(), f"version: {version}")
 
     def test_filtered_gui_needs_a_core(self):
         self.assertTrue(self._run({"pkg1", "pkg2"}))
         self.MANIFEST = (
-            [dict(self.MANIFEST[0][0], packageName="raisin_gui", tagName="0.2.30")],
+            [dict(self.MANIFEST[0][0], packageName="raisin_gui", tagName="0.2.31")],
             "arch-2",
             "2026.3.0",
         )
@@ -2443,9 +2443,9 @@ class TestTransactionalArchiveInstall(unittest.TestCase):
 
     def test_filtered_core_upgrade_keeps_previous_gui_tree_active(self):
         self.assertTrue(self._run({"pkg1", "pkg2"}))
-        self._write_release(self.live, "raisin_gui", "0.2.29")
+        self._write_release(self.live, "raisin_gui", "0.2.30")
         self.MANIFEST = (
-            [dict(self.MANIFEST[0][0], packageName="raisin", tagName="0.6.7")],
+            [dict(self.MANIFEST[0][0], packageName="raisin", tagName="0.6.8")],
             "arch-2",
             "2026.3.0",
         )
@@ -2454,7 +2454,7 @@ class TestTransactionalArchiveInstall(unittest.TestCase):
 
     def _install_core_archive(self):
         self.MANIFEST = (
-            [dict(self.MANIFEST[0][0], packageName="raisin", tagName="0.6.6")],
+            [dict(self.MANIFEST[0][0], packageName="raisin", tagName="0.6.7")],
             "arch-1",
             "2026.2.0",
         )
@@ -2463,7 +2463,7 @@ class TestTransactionalArchiveInstall(unittest.TestCase):
     def test_archive_cannot_drop_the_core_required_by_a_new_robot(self):
         self._install_core_archive()
         self.MANIFEST = (
-            [dict(self.MANIFEST[0][0], packageName="raisin_robot_packages", tagName="0.1.29")],
+            [dict(self.MANIFEST[0][0], packageName="raisin_robot_packages", tagName="0.1.30")],
             "arch-2",
             "2026.3.0",
         )
@@ -2473,7 +2473,7 @@ class TestTransactionalArchiveInstall(unittest.TestCase):
 
     def test_archive_cannot_orphan_a_manually_installed_robot(self):
         self._install_core_archive()
-        self._write_release(self.live, "raisin_robot_packages", "0.1.28")
+        self._write_release(self.live, "raisin_robot_packages", "0.1.29")
         self.MANIFEST = (
             [dict(self.MANIFEST[0][0], packageName="messages", tagName="0.1.0")],
             "arch-2",

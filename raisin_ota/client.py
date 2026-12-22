@@ -608,7 +608,7 @@ def _report_restored_snapshot(
     )
 
 
-_LOGGING_CLIENTS = {"raisin_robot_packages": "0.1.29", "raisin_gui": "0.2.30"}
+_LOGGING_CLIENTS = {"raisin_robot_packages": "0.1.30", "raisin_gui": "0.2.31"}
 _LOGGING_RUNTIME = frozenset({"raisin", *_LOGGING_CLIENTS})
 # Older evaluation plugins pin the common libraries to a single version.
 _BINARY_RUNTIME = _LOGGING_RUNTIME | {"raisin_third_party_common"}
@@ -651,10 +651,10 @@ def _logging_compatibility_error(
                     if require_core:
                         return f"Cannot activate {name} without the required raisin core."
                     return None
-            if (core >= Version("0.6.7")) != (client >= Version(minimum)):
+            if (core >= Version("0.6.8")) != (client >= Version(minimum)):
                 return (
                     f"Cannot combine raisin {core} with {name} {client}. "
-                    f"Update raisin to >=0.6.7 and {name} to >={minimum} together "
+                    f"Update raisin to >=0.6.8 and {name} to >={minimum} together "
                     "or keep both on the previous versions."
                 )
     except (OSError, ValueError, yaml.YAMLError) as error:
