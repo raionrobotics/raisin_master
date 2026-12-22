@@ -87,6 +87,21 @@ class BuildSdkCommandTest(unittest.TestCase):
                 if archive_enabled:
                     stages.archive.assert_called_once_with(target)
 
+    def test_older_core_keeps_header_only_time_and_an_isolated_sdk_prefix(self):
+        from commands.build_sdk import android_target_for_core
+
+        current = tc.resolve_android_target(ndk=str(self.ndk))
+        for version in ("0.6.4", "0.6.6"):
+            legacy = android_target_for_core(current, version)
+            self.assertNotIn("raisin_util", legacy.packages)
+            self.assertIn("raisin_util/time.hpp", legacy.extra_headers)
+            self.assertNotEqual(current.install_dir(), legacy.install_dir())
+        self.assertIn("raisin_util", current.packages)
+        for version in ("0.6.7", "0.6.10"):
+            self.assertEqual(android_target_for_core(current, version), current)
+        with self.assertRaises(tc.TargetConfigError):
+            android_target_for_core(current, "bad-version")
+
     def test_profile_listing_needs_no_toolchain_or_build(self):
         with patch("commands.sdk_target_config.discover_ndk") as ndk, \
                 patch("commands.setup.setup") as setup, \
@@ -989,10 +1004,16 @@ class InstalledSdkTest(unittest.TestCase):
     def test_lite_sdk_installs_only_the_logger_and_time_headers_from_util(self):
         if self.metadata["features"][tc.CORE_VARIANT_OPTION] != "lite":
             self.skipTest("requires a Lite SDK")
-        self.assertTrue((self.prefix / "lib/libraisin_util.so").is_file())
+        from packaging.version import Version
+
+        shared = Version(self.metadata["sdk"]["version"]) >= Version("0.6.7")
+        self.assertEqual((self.prefix / "lib/libraisin_util.so").is_file(), shared)
+        self.assertEqual("raisin_util" in self.metadata["packages"], shared)
         headers = self.prefix / "include/raisin_util"
-        self.assertEqual({p.name for p in headers.glob("*.hpp")},
-                         {"message.hpp", "time.hpp", "simulated_time.hpp"})
+        expected = {"time.hpp", "simulated_time.hpp"}
+        if shared:
+            expected.add("message.hpp")
+        self.assertEqual({p.name for p in headers.glob("*.hpp")}, expected)
 
     def test_sdk_is_relocatable(self):
         # Nothing in the SDK may point back into the workspace that built it.

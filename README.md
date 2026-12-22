@@ -241,6 +241,11 @@ Select matching versions of the installed components in a single transaction. Ra
 requires robot packages 0.1.29 or later and GUI 0.2.30 or later when present.
 Roll these components back together. A bridge-only installation needs neither application.
 
+A filtered OTA update also checks the runtime pair required by the selected package.
+Use complete constraints such as `raisin>=0.6.7,<0.7`. Invalid comparisons stop
+the update before activation. A local source can provide a missing dependency for
+development, but an existing cached binary must also satisfy the new requirements.
+
 If you have both evaluation and test plugins at 0.0.4, explicitly refresh them from a channel
 containing 0.0.5 or later. Reusing the older manifests pins the common libraries to 0.1.2.
 The following example assumes that the stable channel contains the matching packages.
@@ -349,6 +354,11 @@ raisin publish raisin_network --type debug
 #### Build an SDK
 
 Build an SDK for use by other projects. Currently supports Android.
+
+The Android Lite build uses the version in `src/raisin/release.yaml`. Up to 0.6.6
+it uses logging from `raisin_compat` and copies the time headers. From 0.6.7 it
+packages `libraisin_util.so` and the public logging and time headers. The two
+profiles install to separate SDK directories.
 
 | Dependency | Required location |
 | --- | --- |
