@@ -306,6 +306,27 @@ def test_strict_local_version_fails_instead_of_hiding_source_with_a_binary(
     assert "finished successfully" not in output
 
 
+@pytest.mark.parametrize("selected", ["raisin_test_plugin", "raisin_third_party_common"])
+@pytest.mark.parametrize("compatible", [False, True])
+def test_filtered_archive_checks_common_library_in_both_directions(workspace, selected, compatible):
+    previous = prepare_previous_tree(workspace)
+    live = workspace.root / "release/install"
+    common = "raisin_third_party_common"
+    plugin = "raisin_test_plugin"
+    workspace.installed(common, "0.1.7")
+    workspace.installed(plugin, "0.0.5", [f"{common}>=0.1.7"])
+    if selected == plugin:
+        workspace.publish(plugin, "0.0.4", [f"{common}==0.1.7" if compatible else f"{common}==0.1.2"])
+    else:
+        workspace.publish(common, "0.1.8" if compatible else "0.1.2")
+    result = ota.download_all_from_archive(
+        "release", live, archive_version="1.0.0",
+        package_filter=[selected], report_snapshot=False,
+    )
+    assert bool(result) == compatible
+    assert (live.resolve() != previous) == compatible
+
+
 @pytest.mark.parametrize("filtered", [False, True])
 @pytest.mark.parametrize(
     "core,robot,allowed",
@@ -474,6 +495,36 @@ def test_cached_mixed_versions_are_checked_without_downloads(workspace, target):
 
     assert not install.install_command([target], "release")
     assert not workspace.transfers
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_source_consumer_does_not_hide_a_retained_binary_pin(workspace, compatible):
+    previous = prepare_previous_tree(workspace)
+    common = "raisin_third_party_common"
+    plugin = "raisin_test_plugin"
+    requirement = f"{common}>=0.1.2" if compatible else f"{common}==0.1.2"
+    workspace.installed(common, "0.1.2")
+    workspace.installed(plugin, "0.0.4", [requirement])
+    workspace.source(plugin, "0.0.5", [f"{common}>=0.1.7"])
+    workspace.publish(common, "0.1.7")
+
+    assert install.install_command([common], "release", upgrade=True) == compatible
+    assert ((workspace.root / "release/install").resolve() != previous) == compatible
+
+
+def test_core_rollback_keeps_a_cached_consumer_compatible_under_its_checkout(workspace):
+    previous = prepare_previous_tree(workspace)
+    requirements = ["raisin>=0.6.7", "raisin_robot_packages>=0.1.29"]
+    workspace.installed("raisin_test_plugin", "0.0.5", requirements)
+    workspace.source("raisin_test_plugin", "0.0.5", requirements)
+    workspace.installed("raisin", "0.6.7")
+    workspace.installed("raisin_robot_packages", "0.1.29")
+    workspace.publish("raisin", "0.6.6")
+    workspace.publish("raisin_robot_packages", "0.1.28")
+    assert not install.install_command(
+        ["raisin", "raisin_robot_packages"], "release", tag="rollback", strict_local_version=True
+    )
+    assert (workspace.root / "release/install").resolve() == previous
 
 
 def test_active_core_does_not_hide_incompatible_cached_binaries(workspace, capsys):
@@ -941,11 +992,7 @@ def test_source_only_install_does_not_create_a_version_or_query_ota(workspace):
     assert not (workspace.root / "release").exists()
 
 
-@pytest.mark.parametrize("returned_version", ["0.5.0", "2.0.0"])
-def test_timestamp_download_is_validated_before_activation(
-    workspace, monkeypatch, returned_version
-):
-    previous = prepare_previous_tree(workspace)
+def mock_timestamp_blob(workspace, monkeypatch, previous, returned_version, dependencies):
     monkeypatch.setattr(ota, "_get_auth_context", lambda: ("https://ota.invalid", {}))
     monkeypatch.setattr(ota, "_fetch_package_id_by_name", lambda name: name)
     response = SimpleNamespace(
@@ -960,12 +1007,52 @@ def test_timestamp_download_is_validated_before_activation(
         with zipfile.ZipFile(target, "w") as archive:
             archive.writestr(
                 "release.yaml",
-                yaml.safe_dump({"version": returned_version, "dependencies": []}),
+                yaml.safe_dump({"version": returned_version, "dependencies": dependencies}),
             )
             archive.writestr("payload.txt", f"gui=={returned_version}")
         return True
 
     monkeypatch.setattr(ota, "_download_blob_by_hash", timestamp_blob)
+
+
+@pytest.mark.parametrize("timestamp", [False, True])
+@pytest.mark.parametrize("core,allowed", [(None, False), ("0.6.4", False), ("0.6.7", True)])
+def test_direct_download_checks_runtime_before_activation(
+    workspace, monkeypatch, timestamp, core, allowed
+):
+    previous = prepare_previous_tree(workspace)
+    if core:
+        workspace.installed("raisin", core)
+    live = workspace.root / "release/install"
+    dependencies = ["raisin>=0.6.7"]
+    if timestamp:
+        mock_timestamp_blob(workspace, monkeypatch, previous, "0.1.2", dependencies)
+        result = ota.download_package_at_timestamp("plugin", "2026-01-01", "release", live)
+    else:
+        workspace.publish("plugin", "0.1.2", dependencies)
+        result = ota.download_package("plugin", "", "release", live, archive_version="1.0.0")
+    assert bool(result) == allowed
+    assert (live.resolve() != previous) == allowed
+    assert workspace.package_dir("plugin").exists() == allowed
+
+
+def test_archive_rejects_comparison_split_by_yaml_flow_list(workspace):
+    previous = prepare_previous_tree(workspace)
+    workspace.publish("raisin", "0.6.7")
+    workspace.publish("plugin", "0.1.2", yaml.safe_load("[raisin>=0.6.1,<0.6.7]"))
+    live = workspace.root / "release/install"
+    assert not ota.download_all_from_archive(
+        "release", live, archive_version="1.0.0", report_snapshot=False
+    )
+    assert live.resolve() == previous
+
+
+@pytest.mark.parametrize("returned_version", ["0.5.0", "2.0.0"])
+def test_timestamp_download_is_validated_before_activation(
+    workspace, monkeypatch, returned_version
+):
+    previous = prepare_previous_tree(workspace)
+    mock_timestamp_blob(workspace, monkeypatch, previous, returned_version, [])
     success = install.install_command(["gui>=1"], "release", at_timestamp="2026-01-01")
     assert success == (returned_version == "2.0.0")
     if success:

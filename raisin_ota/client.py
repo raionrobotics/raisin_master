@@ -241,6 +241,12 @@ def _ctx() -> OtaContext:
     return _context
 
 
+def _dependency_parts(dependency):
+    if not isinstance(dependency, str):
+        return None
+    return re.fullmatch(r"\s*([a-zA-Z0-9_][a-zA-Z0-9_.-]*)\s*(.*?)\s*", dependency)
+
+
 def parse_version_specifier(spec_str: Optional[str]) -> Optional[SpecifierSet]:
     """Parse the whole constraint for both OTA and CLI, including bare versions."""
     text = (spec_str or "").strip()
@@ -604,6 +610,8 @@ def _report_restored_snapshot(
 
 _LOGGING_CLIENTS = {"raisin_robot_packages": "0.1.29", "raisin_gui": "0.2.30"}
 _LOGGING_RUNTIME = frozenset({"raisin", *_LOGGING_CLIENTS})
+# Older evaluation plugins pin the common libraries to a single version.
+_BINARY_RUNTIME = _LOGGING_RUNTIME | {"raisin_third_party_common"}
 
 
 def _logging_compatibility_error(
@@ -3031,13 +3039,7 @@ def _extract_and_read_deps(
             if not isinstance(declared, list):
                 raise ValueError("dependencies must be a list of package specifiers")
             for dependency in declared:
-                match = (
-                    re.fullmatch(
-                        r"\s*([a-zA-Z0-9_][a-zA-Z0-9_.-]*)\s*(.*?)\s*", dependency
-                    )
-                    if isinstance(dependency, str)
-                    else None
-                )
+                match = _dependency_parts(dependency)
                 if match is None or parse_version_specifier(match.group(2)) is None:
                     raise ValueError(f"invalid dependency specifier: {dependency!r}")
         except ValueError as error:
@@ -3429,13 +3431,20 @@ class PackageInstallTransaction:
             error = _logging_compatibility_error(
                 self.package_base, selected, build_type, sources
             )
-            # Reusing an installed consumer also requires checking its cached providers.
+            # The CLI resolves dependencies before passing its active sources.
+            # Direct downloads and cached providers shadowed by sources need a separate check.
             binaries = names | (selected - sources)
-            if not error and binaries and not _LOGGING_RUNTIME.isdisjoint(sources):
+            # A source checkout can also hide a cached consumer of an updated library.
+            check_cache = not _BINARY_RUNTIME.isdisjoint(sources) or (
+                not _BINARY_RUNTIME.isdisjoint(names)
+                and any(_ctx().package_dir(self.package_base, name, build_type).is_dir()
+                        for name in sources)
+            )
+            if not error and binaries and (source_packages is None or check_cache):
                 error = _binary_logging_error(
                     self.package_base, build_type, binaries, names, source_packages=sources
                 )
-                if error:
+                if error and check_cache:
                     error = f"Cached binaries are incompatible. {error}"
             if error:
                 note_install_failure("unpack", "unpack_failed", error)
@@ -3880,11 +3889,7 @@ def _read_compatible_installed_package(path: Path, spec: SpecifierSet):
         if not spec.contains(version) or not isinstance(dependencies, list):
             return None
         for dependency in dependencies:
-            match = (
-                re.fullmatch(r"\s*([a-zA-Z0-9_][a-zA-Z0-9_.-]*)\s*(.*?)\s*", dependency)
-                if isinstance(dependency, str)
-                else None
-            )
+            match = _dependency_parts(dependency)
             if not match or parse_version_specifier(match.group(2)) is None:
                 return None
         try:
@@ -4400,7 +4405,7 @@ def _archive_logging_error(prepared: PreparedArchiveInstall) -> Optional[str]:
     requested = prepared.requested
     # A full replacement can remove a provider even if it is absent from the
     # manifest. A filtered install only replaces explicitly selected packages.
-    changed = requested if prepared.filtered else requested | _LOGGING_RUNTIME
+    changed = requested if prepared.filtered else requested | _BINARY_RUNTIME
     return _binary_logging_error(staging, build, requested, changed)
 
 
@@ -4411,7 +4416,7 @@ def _binary_logging_error(
     affected = set(changed) | set(requested)
     try:
         consumers = set(requested)
-        if not _LOGGING_RUNTIME.isdisjoint(changed):
+        if not _BINARY_RUNTIME.isdisjoint(changed):
             consumers.update(
                 entry.name for entry in staging.iterdir() if entry.is_dir()
             )
@@ -4431,10 +4436,10 @@ def _binary_logging_error(
             if not isinstance(dependencies, list):
                 return f"Invalid dependencies for {consumer}."
             for dependency in dependencies:
-                if not isinstance(dependency, str):
-                    return f"Invalid dependency for {consumer}."
-                match = re.fullmatch(r"\s*([a-zA-Z0-9_.-]+)\s*(.*?)\s*", dependency)
-                if not match or match[1] not in _LOGGING_RUNTIME:
+                match = _dependency_parts(dependency)
+                if not match:
+                    return f"Invalid dependency for {consumer}: {dependency!r}."
+                if match[1] not in _BINARY_RUNTIME:
                     continue
                 name, constraint = match.groups()
                 if consumer not in requested and name not in changed:
