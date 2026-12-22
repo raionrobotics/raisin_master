@@ -110,7 +110,7 @@ def _android_comm_target():
         message_packages=tuple(profile["message_packages"]),
         source_repositories=tuple(profile["source_repositories"]),
         interface_repositories=tuple(profile["interface_repositories"]),
-        extra_headers=dict(profile["extra_headers"]),
+        extra_headers=dict(profile.get("extra_headers") or {}),
     )
 
 
