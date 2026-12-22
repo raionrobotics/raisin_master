@@ -241,34 +241,18 @@ def _ctx() -> OtaContext:
     return _context
 
 
-def parse_version_specifier(spec_str):
-    """Parse a version specifier string into a SpecifierSet.
-
-    Kept here rather than imported: the CLI's utils module pulls in process
-    globals at import time, and this function needs none of them.
-
-        ""            -> >=0.0.0 (any version)
-        ">=1.0.0"     -> standard specifier
-        ">=1.0,<2.0"  -> compound specifier
-        "1.0.0"       -> treated as ==1.0.0
-
-    Returns a SpecifierSet, or None when the string cannot be parsed.
-    """
-    try:
-        spec_str = (spec_str or "").strip()
-        if not spec_str:
-            return SpecifierSet(">=0.0.0")
-
-        specifiers = re.findall(r"[<>=!~]+[\d.]+", spec_str)
-        if specifiers:
-            formatted = ", ".join(specifiers)
-            formatted = formatted.replace(">, =", ">=").replace("< =", "<=")
-            return SpecifierSet(formatted)
-
-        if re.match(r"^[\d.]+$", spec_str):
-            return SpecifierSet(f"=={spec_str}")
-
+def parse_version_specifier(spec_str: Optional[str]) -> Optional[SpecifierSet]:
+    """Parse the whole constraint for both OTA and CLI, including bare versions."""
+    text = (spec_str or "").strip()
+    if not text:
+        return SpecifierSet(">=0.0.0")
+    if any(not part.strip() for part in text.split(",")):
         return None
+    if re.fullmatch(r"[\d.]+", text):
+        text = f"=={text}"
+    try:
+        # The CLI also accepts space-separated comparisons such as ">=1.0 <2.0".
+        return SpecifierSet(re.sub(r"(?<=[\w.*])\s+(?=[<>=!~])", ",", text))
     except InvalidSpecifier:
         return None
 
@@ -3445,9 +3429,12 @@ class PackageInstallTransaction:
             error = _logging_compatibility_error(
                 self.package_base, selected, build_type, sources
             )
-            if not error and sources and names:
-                # The cached binary tree must also be safe when sources are disabled.
-                error = _logging_compatibility_error(self.package_base, names, build_type)
+            # Reusing an installed consumer also requires checking its cached providers.
+            binaries = names | (selected - sources)
+            if not error and binaries and not _LOGGING_RUNTIME.isdisjoint(sources):
+                error = _binary_logging_error(
+                    self.package_base, build_type, binaries, names, source_packages=sources
+                )
                 if error:
                     error = f"Cached binaries are incompatible. {error}"
             if error:
@@ -4414,12 +4401,14 @@ def _archive_logging_error(prepared: PreparedArchiveInstall) -> Optional[str]:
     # A full replacement can remove a provider even if it is absent from the
     # manifest. A filtered install only replaces explicitly selected packages.
     changed = requested if prepared.filtered else requested | _LOGGING_RUNTIME
-    error = _logging_compatibility_error(staging, changed, build, require_core=True)
-    if error:
-        return error
+    return _binary_logging_error(staging, build, requested, changed)
 
-    # The robot switches a prepared tree without running the CLI resolver.
-    # Also check retained consumers when a runtime package is rolled back.
+
+def _binary_logging_error(
+    staging: Path, build: str, requested, changed, *, source_packages=frozenset()
+) -> Optional[str]:
+    """Validate binary requirements and the runtime pairs used by selected consumers."""
+    affected = set(changed) | set(requested)
     try:
         consumers = set(requested)
         if not _LOGGING_RUNTIME.isdisjoint(changed):
@@ -4450,8 +4439,14 @@ def _archive_logging_error(prepared: PreparedArchiveInstall) -> Optional[str]:
                 name, constraint = match.groups()
                 if consumer not in requested and name not in changed:
                     continue
+                if consumer in requested:
+                    affected.add(name)
                 if name not in versions:
-                    provider = _ctx().package_dir(staging, name, build) / "release.yaml"
+                    directory = _ctx().package_dir(staging, name, build)
+                    # A source-only provider is valid. An existing cached copy must also match.
+                    if name in source_packages and not directory.exists():
+                        continue
+                    provider = directory / "release.yaml"
                     if not provider.is_file():
                         return (
                             f"{consumer} requires {dependency}, but {name} is missing."
@@ -4464,8 +4459,10 @@ def _archive_logging_error(prepared: PreparedArchiveInstall) -> Optional[str]:
                 if spec is None or not spec.contains(versions[name]):
                     return f"{consumer} requires {dependency}, found {name} {versions[name]}."
     except (OSError, ValueError, yaml.YAMLError) as error:
-        return f"Cannot verify archive runtime dependencies: {error}"
-    return None
+        return f"Cannot verify binary runtime dependencies: {error}"
+    return _logging_compatibility_error(
+        staging, affected, build, require_core="raisin" not in source_packages
+    )
 
 
 def commit_prepared_install(prepared: "PreparedArchiveInstall") -> dict:

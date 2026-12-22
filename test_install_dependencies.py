@@ -343,6 +343,72 @@ def test_archive_checks_consumer_requirements_before_switch(
 
 
 @pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize(
+    "version,requirement,allowed",
+    [
+        ("0.6.6", "raisin>= 0.6.7,<0.7", False),
+        ("0.6.7", "raisin >= 0.6.7", True),
+        ("0.6.6", "raisin>= 0.6.7 <0.7", False),
+        ("0.6.7", "raisin>= 0.6.7 <0.7", True),
+        ("0.7.0", "raisin>=0.6.7, < 0.7", False),
+        ("0.6.7", "raisin>=0.6.7,invalid", False),
+        ("0.6.7", "raisin>=0.6.7,,<0.7", False),
+    ],
+)
+def test_archive_checks_entire_constraint(workspace, version, requirement, allowed, filtered):
+    previous = prepare_previous_tree(workspace)
+    workspace.installed("raisin", version)
+    workspace.publish("plugin", "0.1.2", [requirement])
+    if not filtered:
+        workspace.publish("raisin", version)
+    live = workspace.root / "release/install"
+    result = ota.download_all_from_archive(
+        "release", live, archive_version="1.0.0",
+        package_filter=["plugin"] if filtered else None, report_snapshot=False,
+    )
+    assert bool(result) == allowed
+    assert (live.resolve() != previous) == allowed
+
+
+@pytest.mark.parametrize(
+    "core,robot,allowed",
+    [("0.6.7", "0.1.28", False), ("0.6.6", "0.1.28", True), ("0.6.7", "0.1.29", True)],
+)
+def test_filtered_consumer_checks_its_runtime_pair(workspace, core, robot, allowed):
+    previous = prepare_previous_tree(workspace)
+    workspace.installed("raisin", core)
+    workspace.installed("raisin_robot_packages", robot)
+    workspace.publish("raisin_raibo2", "0.1.18", ["raisin>=0.6.1", "raisin_robot_packages>=0.1.28"])
+    live = workspace.root / "release/install"
+    result = ota.download_all_from_archive(
+        "release", live, archive_version="1.0.0",
+        package_filter=["raisin_raibo2"], report_snapshot=False,
+    )
+    assert bool(result) == allowed
+    assert (live.resolve() != previous) == allowed
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize(
+    "core,robot,allowed",
+    [(None, None, True), (None, "0.1.28", False), ("0.6.6", "0.1.28", False), ("0.6.7", "0.1.29", True)],
+)
+def test_active_sources_cannot_hide_stale_cached_providers(workspace, reuse, core, robot, allowed):
+    workspace.source("raisin", "0.6.7")
+    workspace.source("raisin_robot_packages", "0.1.29", ["raisin>=0.6.7"])
+    if core:
+        workspace.installed("raisin", core)
+    if robot:
+        workspace.installed("raisin_robot_packages", robot)
+    provide = workspace.installed if reuse else workspace.publish
+    provide("raisin_raibo2", "0.1.18", ["raisin>=0.6.7", "raisin_robot_packages>=0.1.29"])
+    assert install.install_command(["raisin_raibo2"], "release") == allowed
+    assert workspace.package_dir("raisin_raibo2").exists() == (reuse or allowed)
+    if reuse:
+        assert not workspace.transfers
+
+
+@pytest.mark.parametrize("filtered", [False, True])
 def test_archive_rollback_checks_retained_consumer(workspace, filtered):
     previous = prepare_previous_tree(workspace)
     workspace.installed("raisin", "0.6.7")
