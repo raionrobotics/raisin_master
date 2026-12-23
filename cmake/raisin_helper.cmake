@@ -8,7 +8,12 @@ function(raisin_install_without_config PROJECT_NAME)
     # Parse optional arguments, specifically NAMESPACE
     cmake_parse_arguments(ARG "" "NAMESPACE" "" ${ARGN})
 
-    install(DIRECTORY include/ DESTINATION include)
+    get_target_property(public_headers ${PROJECT_NAME} RAISIN_INSTALL_HEADERS)
+    if(public_headers)
+        install(FILES ${public_headers} DESTINATION include/${PROJECT_NAME})
+    else()
+        install(DIRECTORY include/ DESTINATION include)
+    endif()
 
     # This command installs the targets and associates them with an export set.
     # It does NOT take a NAMESPACE argument itself.

@@ -71,6 +71,12 @@ Next, open **`configuration_setting.yaml`** and edit the following fields:
 * **`robot.api_key`**: (Optional) Robot API key for robot-authenticated OTA downloads. Prefer `RAISIN_ROBOT_API_KEY` for deployments.
 * **`robot.node`**: (Required when using a robot API key) Robot-local node key registered on the OTA server, e.g. `"jetson"` or `"primary"`.
 * **`packages_to_ignore`**: (Optional) List of packages to exclude from the build process.
+  A name excludes all copies. Use a path relative to `src/`, such as
+  `raisin_plugin/raisin_mcap_recorder_plugin`, to exclude only that copy. Select
+  one provider when two source directories have the same CMake package name.
+  To build the production gimbal alongside the firmware repository, exclude
+  `EE200_RT_Gimbal/firmware/GimbalHat/rpi_firmware_sample`. Both define
+  `raisin_gimbal_plugin`. Setup checks these targets before cleaning the workspace.
 * **`repos_to_ignore`**: (Optional) List of repositories to exclude (uses prebuilt binaries instead).
 
 ### 3. OTA Server Configuration
@@ -234,6 +240,58 @@ raisin install raisin_network --type debug --archive-name team-robot --archive-v
 >
 > If neither resolves, required OTA downloads fail and the previous package tree remains active. Each fallback prints a warning. Pass `--tag <name>` to override (e.g. `beta`), or `--tag none` to skip the tag and use the legacy latest-by-time selection on OTA. Explicit tag/archive/timestamp selection refreshes binaries while retaining active sources.
 
+#### Logging compatibility when upgrading to Raisin 0.6.8
+
+Upgrade the installer on the deployment machine and the OTA client on each robot first.
+Select matching versions of the installed components in a single transaction. Raisin 0.6.8
+requires robot packages 0.1.30 or later and GUI 0.2.31 or later when present.
+Roll these components back together. A bridge-only installation needs neither application.
+
+Filtered OTA updates and individual package downloads check the selected consumer's
+requirements for the core, GUI, robot packages and `raisin_third_party_common`
+before activation. Changing one of these providers also checks retained binaries
+that depend on it. Use one comparison per published dependency,
+for example `dependencies: [raisin>=0.6.8]`. When reading a local YAML flow list,
+quote a compound constraint such as `["raisin>=0.6.8,<0.7"]` so the comma stays
+inside the requirement. A comparison without a package name stops activation. A local source can provide a missing dependency for
+development, but an existing cached binary must also satisfy the new requirements.
+
+If you have both evaluation and test plugins at 0.0.4, explicitly refresh them from a channel
+containing 0.0.5 or later. Reusing the older manifests pins the common libraries to 0.1.2.
+The following example assumes that the stable channel contains the matching packages.
+
+```bash
+raisin install raisin_eval_plugin raisin_test_plugin --upgrade --tag stable
+```
+
+Include any other installed components that need upgrading in the same command.
+For a source build, update active checkouts too. Setup prioritizes them over cached packages.
+When activating new binaries, the cached core and apps must also work together without those
+checkouts. If an older cached core blocks a compatible app upgrade, temporarily exclude the
+corresponding checkouts via `repos_to_ignore`, upgrade the cached core and installed apps
+together, then restore the checkout selection. Installing unrelated packages does not
+validate unselected source pairs.
+
+When two packages ship the same plugin, setup prefers the dedicated library
+for each build type. If only the bundle supplies the other build type, its
+library stays installed if both variants have the same shared headers,
+configuration, scripts, resources and CMake files. Conflicting files or
+different core logging headers stop setup before it replaces the existing
+installation. Install matching versions for both build types and retry.
+Shared files and companion tools prefer the dedicated package, then Release
+within that package. The managed OTA agent
+selects one build type at a time. Other plugins in the bundle stay installed.
+
+| Plugin | Preferred binary package | Fallback package |
+|---|---|---|
+| `raisin_mcap_recorder_plugin` | `raisin_mcap_recorder` | `raisin_plugin` |
+| `raisin_locomotion_eval_plugin` | `raisin_eval_plugin` | `raisin_test_plugin` |
+
+For a source build, a plugin selected directly or as a dependency takes
+precedence over either binary. An unselected plugin in a different repository
+does not replace the installed binary or its configuration.
+If both source copies are present, use `packages_to_ignore` to select one.
+
 ### 6. Install Package Dependencies
 
 Run the package dependency installer to install package-specific dependencies (e.g., vcpkg packages, ROS packages, custom libraries).
@@ -246,6 +304,12 @@ sudo bash install_dependencies.sh
 ### 7. Setup and Generate Build Files
 
 Run the `setup` command to configure the CMake environment and generate interface files.
+You can combine aliases from `RAISIN_BUILD_TARGETS.yaml`, directories relative
+to `src/`, and package names. Setup checks each argument before clearing the
+existing installation. An alias can include optional patterns. A directory
+takes precedence over a package with the same name, so use an explicit path
+such as `raisin/raisin_plugin` to select just the core plugin package.
+
 ```bash
 # Setup all packages
 raisin setup
@@ -326,6 +390,11 @@ raisin publish raisin_network --type debug
 #### Build an SDK
 
 Build an SDK for use by other projects. Currently supports Android.
+
+The Android Lite build uses the version in `src/raisin/release.yaml`. Up to 0.6.6
+it uses logging from `raisin_compat` and copies the time headers. From 0.6.8 it
+packages `libraisin_util.so` and the public logging and time headers. The two
+profiles install to separate SDK directories.
 
 | Dependency | Required location |
 | --- | --- |

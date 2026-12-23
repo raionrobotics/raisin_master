@@ -45,10 +45,10 @@ CORE_VARIANT_OPTION = "RAISIN_CORE_VARIANT"
 # for each complete variant; only CMake expands variants into feature macros.
 CORE_VARIANT_PACKAGES = {
     "full": {"raisin_data_logger", "raisin_parameter", "raisin_shared_memory",
-             "websocketpp", "raisin_util"},
+             "websocketpp"},
     "lite": {"raisin_compat", "raisin_empty_encryption"},
 }
-BASE_PACKAGES = {"raisin_thread_pool", "raisin_encryption"}
+BASE_PACKAGES = {"raisin_thread_pool", "raisin_encryption", "raisin_util"}
 
 
 class TargetConfigError(Exception):

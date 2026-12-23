@@ -16,11 +16,13 @@ import shutil
 import subprocess
 import tarfile
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, Optional
 
 import click
 import yaml
+from packaging.version import InvalidVersion, Version
 
 from commands import globals as g
 from commands.sdk_target_config import (
@@ -60,6 +62,23 @@ def read_sdk_version(script_directory: str) -> str:
             data = yaml.safe_load(f) or {}
         return str(data.get("version", "0.0.0"))
     return "0.0.0"
+
+
+def android_target_for_core(target: TargetConfig, version: str) -> TargetConfig:
+    """Older Lite builds provide logging in raisin_compat and need only time headers."""
+    try:
+        if Version(version) >= Version("0.6.8"):
+            return target
+    except InvalidVersion as error:
+        raise TargetConfigError(f"invalid raisin SDK version: {version}") from error
+    return replace(
+        target,
+        packages=tuple(p for p in target.packages if p != "raisin_util"),
+        extra_headers={
+            "raisin_util/time.hpp": "src/raisin/raisin_util/include/raisin_util/time.hpp",
+            **target.extra_headers,
+        },
+    )
 
 
 def _git(repo: Path, *args) -> Optional[str]:
@@ -366,6 +385,7 @@ def build_android_sdk(profile, abi, api_level, ndk, stl, build_type, march, arch
             profile_name=profile, abi=abi, api_level=api_level, ndk=ndk, stl=stl,
             build_type=build_type, march=march,
         )
+        target = android_target_for_core(target, read_sdk_version(g.script_directory))
     except TargetConfigError as e:
         raise click.ClickException(str(e))
 

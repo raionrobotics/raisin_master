@@ -2362,6 +2362,128 @@ class TestTransactionalArchiveInstall(unittest.TestCase):
                 "release", self.live, archive_version="2026.2.0", **kwargs
             )
 
+    def _write_release(self, base, name, version):
+        path = ota._ctx().package_dir(base, name, "release")
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "release.yaml").write_text(f"version: {version}\n", encoding="utf-8")
+
+    def test_fatal_handler_version_pairs(self):
+        for name, old, new in (
+            ("raisin_robot_packages", "0.1.29", "0.1.30"),
+            ("raisin_gui", "0.2.30", "0.2.31"),
+        ):
+            for core, client, compatible in (
+                ("0.6.7", old, True),
+                ("0.6.7", new, False),
+                ("0.6.8", old, False),
+                ("0.6.8", new, True),
+            ):
+                with self.subTest(name=name, core=core, client=client):
+                    base = self.release / name
+                    self._write_release(base, "raisin", core)
+                    self._write_release(base, name, client)
+                    for changed in ({"raisin"}, {name}, {"raisin", name}):
+                        error = ota._logging_compatibility_error(base, changed, "release")
+                        self.assertEqual(error is None, compatible, error)
+
+    def test_core_only_install_needs_no_robot_or_gui(self):
+        self._write_release(self.live, "raisin", "0.6.8")
+        self.assertIsNone(ota._logging_compatibility_error(self.live, {"raisin"}, "release"))
+
+    def test_package_transaction_rejects_old_robot_and_new_core(self):
+        with ota.PackageInstallTransaction(self.live) as tx:
+            base = tx.stage()
+            self._write_release(base, "raisin", "0.6.8")
+            self._write_release(base, "raisin_robot_packages", "0.1.29")
+            tx.record_package("raisin", "release")
+            self.assertFalse(tx.commit())
+        self.assertFalse(self.live.is_symlink())
+
+    def test_staged_core_also_checks_selected_robot_source(self):
+        source = Path(self._tmp.name) / "src" / "raisin_robot_packages"
+        source.mkdir(parents=True)
+        (source / "release.yaml").write_text("version: 0.1.29\n", encoding="utf-8")
+        with ota.PackageInstallTransaction(self.live) as tx:
+            self._write_release(tx.stage(), "raisin", "0.6.8")
+            tx.record_package("raisin", "release")
+            tx.resolved_sources.add("raisin_robot_packages")
+            self.assertFalse(tx.commit())
+
+    def test_unknown_client_version_blocks_the_core_switch(self):
+        self._write_release(self.live, "raisin", "0.6.8")
+        self._write_release(self.live, "raisin_gui", "unknown")
+        error = ota._logging_compatibility_error(self.live, {"raisin"}, "release")
+        self.assertIsNotNone(error)
+        self.assertIsNone(ota._logging_compatibility_error(self.live, {"unrelated"}, "release"))
+
+    def test_filtered_messages_leave_an_unrelated_mixed_pair_untouched(self):
+        self.assertTrue(self._run({"pkg1", "pkg2"}))
+        self._write_release(self.live, "raisin", "0.6.8")
+        self._write_release(self.live, "raisin_gui", "0.2.30")
+        self.MANIFEST = (
+            [dict(self.MANIFEST[0][0], packageName="messages", tagName="0.1.0")],
+            "arch-2",
+            "2026.3.0",
+        )
+        self.assertIn("messages", self._run({"messages"}, package_filter=["messages"]))
+        self.assertEqual(install_tree.current_version(self.release), "2026.3.0")
+        for name, version in (("raisin", "0.6.8"), ("raisin_gui", "0.2.30")):
+            path = ota._ctx().package_dir(self.live, name, "release")
+            self.assertEqual((path / "release.yaml").read_text().strip(), f"version: {version}")
+
+    def test_filtered_gui_needs_a_core(self):
+        self.assertTrue(self._run({"pkg1", "pkg2"}))
+        self.MANIFEST = (
+            [dict(self.MANIFEST[0][0], packageName="raisin_gui", tagName="0.2.31")],
+            "arch-2",
+            "2026.3.0",
+        )
+        self.assertEqual(self._run({"raisin_gui"}, package_filter=["raisin_gui"]), {})
+        self.assertEqual(install_tree.current_version(self.release), "2026.2.0")
+
+    def test_filtered_core_upgrade_keeps_previous_gui_tree_active(self):
+        self.assertTrue(self._run({"pkg1", "pkg2"}))
+        self._write_release(self.live, "raisin_gui", "0.2.30")
+        self.MANIFEST = (
+            [dict(self.MANIFEST[0][0], packageName="raisin", tagName="0.6.8")],
+            "arch-2",
+            "2026.3.0",
+        )
+        self.assertEqual(self._run({"raisin"}, package_filter=["raisin"]), {})
+        self.assertEqual(install_tree.current_version(self.release), "2026.2.0")
+
+    def _install_core_archive(self):
+        self.MANIFEST = (
+            [dict(self.MANIFEST[0][0], packageName="raisin", tagName="0.6.7")],
+            "arch-1",
+            "2026.2.0",
+        )
+        self.assertIn("raisin", self._run({"raisin"}))
+
+    def test_archive_cannot_drop_the_core_required_by_a_new_robot(self):
+        self._install_core_archive()
+        self.MANIFEST = (
+            [dict(self.MANIFEST[0][0], packageName="raisin_robot_packages", tagName="0.1.30")],
+            "arch-2",
+            "2026.3.0",
+        )
+        self.assertEqual(self._run({"raisin_robot_packages"}), {})
+        self.assertEqual(install_tree.current_version(self.release), "2026.2.0")
+        self.assertTrue(ota._ctx().package_dir(self.live, "raisin", "release").is_dir())
+
+    def test_archive_cannot_orphan_a_manually_installed_robot(self):
+        self._install_core_archive()
+        self._write_release(self.live, "raisin_robot_packages", "0.1.29")
+        self.MANIFEST = (
+            [dict(self.MANIFEST[0][0], packageName="messages", tagName="0.1.0")],
+            "arch-2",
+            "2026.3.0",
+        )
+        self.assertEqual(self._run({"messages"}), {})
+        self.assertEqual(install_tree.current_version(self.release), "2026.2.0")
+        for name in ("raisin", "raisin_robot_packages"):
+            self.assertTrue(ota._ctx().package_dir(self.live, name, "release").is_dir())
+
     def test_complete_install_commits_and_goes_live(self):
         results = self._run({"pkg1", "pkg2"})
 
@@ -5307,18 +5429,35 @@ class TestPublishArchivesOnlyThisBuild(unittest.TestCase):
     """
 
     @patch("commands.publish._get_publish_march", return_value="")
-    @patch("commands.publish.setup")
-    def test_files_from_an_earlier_publish_are_not_archived(self, _setup, _march):
-        from commands.publish import _build_package
+    def test_files_from_an_earlier_publish_are_not_archived(self, _march):
+        from commands.publish import _build_package, _get_paths
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        # Setup now owns cleanup so a rejected deployment leaves the previous tree intact.
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.multiple(g, script_directory=tmpdir, generated_dir="", build_pattern=[],
+                           os_type="ubuntu", os_version="24.04", architecture="x86_64",
+                           vcpkg_dependencies=set()),
+            patch("commands.setup.check_supported_architecture"),
+            patch("commands.setup.guard_src_repo_lfs_assets"),
+            patch("commands.setup.get_commit_hash", return_value=None),
+            patch("commands.setup.generate_vcpkg_json"),
+        ):
             root = Path(tmpdir)
+            (root / "configuration_setting.yaml").write_text("user_type: devel\n")
+            (root / "templates").mkdir()
+            (root / "templates/CMakeLists.txt").write_text("@@SUB_PROJECT@@")
+            (root / "templates/raisin_serialization_base.hpp").touch()
             target = root / "src" / "mypkg"
             (target / "deps").mkdir(parents=True)
             (target / "release.yaml").write_text("version: 1.0.0\n")
             (target / "deps" / "apt.txt").write_text("libfoo-dev\n")
 
-            install_dir = root / "release" / "install" / "mypkg" / "release"
+            paths = _get_paths("mypkg", "release")
+            install_dir = paths["install_dir"]
+            paths["build_dir"].mkdir(parents=True)
+            old_cache = paths["build_dir"] / "CMakeCache.txt"
+            old_cache.write_text("old")
             (install_dir / "lib").mkdir(parents=True)
             (install_dir / "deps").mkdir()
             (install_dir / "lib" / "libold.so").write_text("old")
@@ -5328,16 +5467,12 @@ class TestPublishArchivesOnlyThisBuild(unittest.TestCase):
                 (install_dir / "lib").mkdir(parents=True, exist_ok=True)
                 (install_dir / "lib" / "libnew.so").write_text("new")
 
-            paths = {
-                "target_dir": target,
-                "install_dir": install_dir,
-                "build_dir": root / "release" / "build" / "mypkg" / "release",
-            }
             with patch("commands.publish._build_linux", side_effect=cmake_install), patch(
                 "commands.publish._build_windows", side_effect=cmake_install
             ):
                 self.assertTrue(_build_package("mypkg", "release", paths))
 
+            self.assertFalse(old_cache.exists())
             self.assertTrue((install_dir / "lib" / "libnew.so").is_file())
             self.assertTrue((install_dir / "deps" / "apt.txt").is_file())
             self.assertFalse((install_dir / "lib" / "libold.so").exists())

@@ -20,7 +20,10 @@ from pathlib import Path
 from collections import defaultdict
 from typing import List, Dict, Set, Optional, Union
 
-from commands.repo_dependency_check import guard_src_repo_release_yaml_dependencies
+from commands.repo_dependency_check import (
+    guard_src_repo_release_yaml_dependencies,
+    is_ignored_package,
+)
 from commands.sdk_target_config import TargetConfig, TargetConfigError
 from commands.git_commands import find_repos_with_lfs_pointers
 from raisin_ota import runtime_prefix
@@ -244,64 +247,36 @@ def setup_command(test, targets):
 
 
 def process_build_targets(targets):
-    """
-    Process build targets and update global build_pattern.
+    """Keep CLI targets separate until package discovery can validate each one."""
+    g.build_pattern = list(targets)
 
-    Args:
-        targets: List of target names or paths
 
-    This function parses RAISIN_BUILD_TARGETS.yaml files and updates g.build_pattern
-    based on the requested targets.
-    """
+def _build_aliases():
     script_directory = g.script_directory
     repos_to_ignore = set(get_repos_to_ignore())
 
-    # Check if targets specify a directory path
-    if len(targets) > 1 and (Path(script_directory) / "src" / targets[0]).exists():
-        repo_name = get_repo_name_from_path(Path(script_directory) / "src" / targets[0])
+    all_build_maps = {}
+    yaml_search_path = os.path.join(
+        script_directory, "src", "**", "RAISIN_BUILD_TARGETS.yaml"
+    )
+
+    for filepath in glob.glob(yaml_search_path, recursive=True):
+        repo_name = get_repo_name_from_path(filepath)
         if repo_name and repo_name in repos_to_ignore:
-            click.echo(
-                f"⚠️  Repository '{repo_name}' is configured to be ignored. Skipping."
-            )
-            g.build_pattern = []
-            return
+            continue
 
-        g.build_pattern = [
-            name
-            for name in os.listdir(Path(script_directory) / "src" / targets[0])
-            if os.path.isdir(
-                os.path.join(Path(script_directory) / "src" / targets[0], name)
-            )
-        ]
-    else:
-        all_build_maps = {}
-        yaml_search_path = os.path.join(
-            script_directory, "src", "**", "RAISIN_BUILD_TARGETS.yaml"
-        )
+        with open(filepath, "r") as f:
+            try:
+                yaml_content = yaml.safe_load(f)
+                if yaml_content:
+                    all_build_maps.update(yaml_content)
+            except yaml.YAMLError as e:
+                click.echo(
+                    f"Warning: Could not parse YAML file {filepath}. Error: {e}",
+                    err=True,
+                )
 
-        for filepath in glob.glob(yaml_search_path, recursive=True):
-            repo_name = get_repo_name_from_path(filepath)
-            if repo_name and repo_name in repos_to_ignore:
-                continue
-
-            with open(filepath, "r") as f:
-                try:
-                    yaml_content = yaml.safe_load(f)
-                    if yaml_content:
-                        all_build_maps.update(yaml_content)
-                except yaml.YAMLError as e:
-                    click.echo(
-                        f"Warning: Could not parse YAML file {filepath}. Error: {e}",
-                        err=True,
-                    )
-
-        # Collect build patterns based on the input targets
-        found_patterns = []
-        for target in targets:
-            patterns_for_target = all_build_maps.get(target, [])
-            found_patterns.extend(patterns_for_target)
-
-        g.build_pattern = found_patterns
+    return all_build_maps
 
 
 def interface_package(definition):
@@ -687,6 +662,17 @@ def find_topic_directories(search_directories):
     return topic_directories
 
 
+def _project_target(root):
+    """Recognize a literal project name used as a target, even in a sample folder."""
+    text = (Path(root) / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
+    project = re.search(r'(?im)^\s*project\s*\(\s*"?([\w.+-]+)"?(?=[\s)])', text)
+    if project and re.search(
+        r'(?im)^\s*add_(?:library|executable)\s*\(\s*"?\${PROJECT_NAME}"?(?=[\s)])', text
+    ):
+        return project[1]
+    return None
+
+
 def find_project_directories(
     search_directories,
     install_dir,
@@ -699,7 +685,7 @@ def find_project_directories(
     Return a list of these directories.
     The function will not search further into subdirectories once a 'CMakeLists.txt' file is found.
 
-    :param install_dir:
+    :param install_dir: Copy resources here, or pass None for discovery only.
     :param packages_to_ignore:
     :param search_directories: A list of directories to search (e.g., ['src', 'messages']).
     """
@@ -708,7 +694,8 @@ def find_project_directories(
         packages_to_ignore = []
     repo_ignore_set = set(repos_to_ignore or [])
     allow_set = set(packages_allowed) if packages_allowed is not None else None
-    project_directories = []
+    packages_by_name = {}
+    targets = {}
 
     # Walk through the specified directories
     for search_dir in search_directories:
@@ -721,7 +708,7 @@ def find_project_directories(
                     dirs.clear()
                     continue
             project_name = os.path.basename(root)
-            if project_name in packages_to_ignore:
+            if is_ignored_package(root, packages_to_ignore):
                 dirs.clear()
                 continue
             if "CMakeLists.txt" in files:
@@ -729,11 +716,27 @@ def find_project_directories(
                 dirs.clear()
                 if allow_set is not None and project_name not in allow_set:
                     continue
-                # Add the directory containing CMakeLists.txt to the list
-                project_directories.append(root)
+                previous = packages_by_name.setdefault(project_name, root)
+                if previous != root:
+                    raise click.ClickException(
+                        f"Duplicate CMake package '{project_name}' in {previous} and {root}. "
+                        "Exclude one path relative to src/ in packages_to_ignore."
+                    )
+                target = _project_target(root)
+                if target and targets.setdefault(target, root) != root:
+                    raise click.ClickException(
+                        f"Duplicate CMake target '{target}' in {targets[target]} and {root}. "
+                        "Exclude one path relative to src/ in packages_to_ignore."
+                    )
 
+    projects = list(packages_by_name.values())
+    if install_dir is not None:
+        _copy_project_resources(projects, install_dir)
+    return projects
+
+
+def _copy_project_resources(project_directories, install_dir):
     packages_by_name = {os.path.basename(d): d for d in project_directories}
-
     for project_directory in project_directories:
         # Directories to copy
         directories_to_copy = ["resource", "config", "scripts"]
@@ -767,8 +770,6 @@ def find_project_directories(
 
                 # Copy the entire directory
                 shutil.copytree(source_dir, target_path, dirs_exist_ok=True)
-
-    return project_directories
 
 
 def _repo_directory(project_directory):
@@ -831,7 +832,7 @@ def find_interface_files(
                     dirs.clear()
                     continue
             # Prune the search if the package directory should be ignored
-            if os.path.basename(root) in packages_to_ignore:
+            if is_ignored_package(root, packages_to_ignore):
                 dirs.clear()
                 continue
 
@@ -999,64 +1000,68 @@ def topological_sort(graph, keys):
     return keys
 
 
-def update_cmake_file(
-    project_directories,
-    cmake_dir,
-    build_test_enabled: bool,
-    generated_install_dir: str = "generated/include",
-):
-    """
-    Generate a new CMakeLists.txt file by adding projects that either match
-    the global 'g.build_pattern' (if not empty) or all projects, including their
-    full dependency trees.
-    """
-    # 1. Always build the full dependency graph first to know all relationships
+def _requested_projects(project_directories, pure_projects):
+    """Each argument must match. Individual patterns in an alias may be optional."""
+    aliases = _build_aliases()
+    src = Path(g.script_directory) / "src"
+    paths = [Path(p) for p in project_directories] + [p for _, _, p, _ in pure_projects]
+    names = {p.name for p in paths}
+    selected = set()
+    for target in g.build_pattern:
+        if target in aliases:
+            patterns = aliases[target]
+            if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
+                raise click.ClickException(f"Expected build patterns for '{target}'.")
+            matches = {name for pattern in patterns for name in fnmatch.filter(names, pattern)}
+        elif (src / target).is_dir():
+            # A repository path may also be the name of a package in another repository.
+            matches = {p.name for p in paths if p.is_relative_to(src / target)}
+        else:
+            matches = set(fnmatch.filter(names, target))
+        if not matches:
+            raise click.ClickException(f"No active projects match '{target}'.")
+        selected.update(matches)
+    return selected
+
+
+def _selected_project_names(project_directories, pure_projects=()):
+    """Resolve build targets and their dependencies before choosing binary providers."""
     full_graph = build_dependency_graph(project_directories)
-    all_project_names = list(full_graph.keys())
-
-    projects_to_include = set()
-
-    # 2. If g.build_pattern is set, filter projects. Otherwise, include all.
-    if not g.build_pattern:
-        # If g.build_pattern is empty, include all discovered projects
-        projects_to_include = set(all_project_names)
-    else:
-        # Find initial projects matching the build patterns
-        initial_matches = {
-            name
-            for name in all_project_names
-            for pattern in g.build_pattern
-            if fnmatch.fnmatch(name, pattern)
-        }
-
-        # Find all dependencies for the matched projects recursively
-        queue = list(initial_matches)
-        visited = set()
-        while queue:
-            project_name = queue.pop(0)
-            if project_name in visited:
+    projects_to_include = set(full_graph)
+    if g.build_pattern:
+        pending = _requested_projects(project_directories, pure_projects)
+        projects_to_include = set()
+        while pending:
+            name = pending.pop()
+            if name in projects_to_include or name not in full_graph:
                 continue
+            projects_to_include.add(name)
+            pending.update(full_graph[name])
 
-            visited.add(project_name)
-            projects_to_include.add(project_name)
-
-            # Add its dependencies to the queue to be processed
-            dependencies = full_graph.get(project_name, [])
-            queue.extend(dependencies)
-
-    # 3. Create a new graph containing only the projects to be included
     filtered_graph = {
         project: [dep for dep in deps if dep in projects_to_include]
         for project, deps in full_graph.items()
         if project in projects_to_include
     }
 
-    # 4. Perform a topological sort on the filtered set of projects
     sorted_project_names = list(filtered_graph.keys())
     for _ in range(2):  # Assuming this double-sort is for stabilization
         sorted_project_names = topological_sort(filtered_graph, sorted_project_names)
 
-    # 5. Generate the CMakeLists.txt content from the sorted, filtered list
+    return sorted_project_names
+
+
+def update_cmake_file(
+    project_directories,
+    cmake_dir,
+    build_test_enabled: bool,
+    generated_install_dir: str = "generated/include",
+    *,
+    project_names=None,
+):
+    """Generate CMake for the same ordered selection used during deployment."""
+    if project_names is None:
+        project_names = _selected_project_names(project_directories)
     template_path = os.path.join(g.script_directory, "templates", "CMakeLists.txt")
     with open(template_path, "r") as template_file:
         cmake_template_content = template_file.read()
@@ -1065,7 +1070,7 @@ def update_cmake_file(
     project_dir_map = {os.path.basename(d): d for d in project_directories}
 
     subdirectory_lines = []
-    for project_name in sorted_project_names:
+    for project_name in project_names:
         if project_name in project_dir_map:
             project_dir = project_dir_map[project_name]
             if (Path(project_dir) / "CMakeLists.txt").is_file():
@@ -1601,6 +1606,7 @@ def _discover_pure_cmake_projects(
             if (
                 not project
                 or project in packages_to_ignore
+                or (Path(repo_name) / project).as_posix() in packages_to_ignore
                 or os.path.isabs(project)
                 or ".." in Path(project).parts
             ):
@@ -1626,6 +1632,8 @@ def build_pure_cmake_projects(
     repos_to_ignore=None,
     force_rebuild=False,
     raisin_march: Optional[str] = None,
+    *,
+    projects=None,
 ):
     """
     Build pure CMake projects in one configuration and install them to install_dir.
@@ -1637,9 +1645,10 @@ def build_pure_cmake_projects(
     Uses a hash-based cache to skip rebuilding unchanged projects.
     Pass force_rebuild=True to bypass the cache and rebuild everything.
     """
-    projects = _discover_pure_cmake_projects(
-        package_name, packages_to_ignore, repos_to_ignore
-    )
+    if projects is None:
+        projects = _discover_pure_cmake_projects(
+            package_name, packages_to_ignore, repos_to_ignore
+        )
     if not projects:
         return []
 
@@ -1804,14 +1813,7 @@ def release_record_name(repo, workspace_root):
     return os.path.basename(repo)
 
 
-def deploy_install_packages():
-    """Deploy the installed packages into install/, except those built from src/.
-
-    The copy itself is `raisin_ota.runtime_prefix`, shared with the OTA agent.
-    What stays here is what only a source build needs: leaving out the packages
-    src/ replaces, and collecting each deployed package's generated headers and
-    vcpkg dependencies.
-    """
+def _plan_install_packages(source_plugins, publishing=""):
     workspace = Path(g.script_directory)
     context = OtaContext(
         workspace=workspace,
@@ -1819,11 +1821,21 @@ def deploy_install_packages():
         os_version=g.os_version,
         architecture=g.architecture,
     )
-    deployed = runtime_prefix.deploy_packages(
-        context,
-        workspace / "install",
-        skip=_packages_built_from_src(workspace, set(get_repos_to_ignore())),
-    )
+    skip = _packages_built_from_src(workspace, set(get_repos_to_ignore()))
+    if publishing:
+        skip.add(publishing)
+    try:
+        return runtime_prefix.PackageDeployment(context, skip, source_plugins=source_plugins)
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
+
+
+def deploy_install_packages(source_plugins=(), *, deployment=None):
+    """Deploy binaries and collect generated headers and vcpkg dependencies."""
+    workspace = Path(g.script_directory)
+    if deployment is None:
+        deployment = _plan_install_packages(source_plugins)
+    deployed = deployment.copy_to(workspace / "install")
     if not deployed:
         print(
             f"🤷 No installed packages found for the current system ({g.os_type}/{g.os_version}/{g.architecture})."
@@ -1944,10 +1956,13 @@ def resolve_sdk_dependencies(target: TargetConfig, packages_to_ignore, repos_to_
     source_packages = {}
     for source in source_roots:
         for directory, children, _ in os.walk(source):
-            children[:] = [name for name in children if name not in ignored and name != ".git"]
             package = Path(directory)
-            if package.name in wanted and package.name not in ignored:
-                if any((package / kind).is_dir() for kind in ("msg", "srv", "action")):
+            children[:] = [
+                name for name in children
+                if name != ".git" and not is_ignored_package(package / name, ignored)
+            ]
+            if package.name in wanted:
+                if any(kind in children for kind in ("msg", "srv", "action")):
                     # Core-owned definitions take precedence over message repositories.
                     source_packages.setdefault(package.name, package)
 
@@ -2204,6 +2219,8 @@ def setup(
     raisin_march: Optional[str] = None,
     target: Optional[TargetConfig] = None,
     package_source_dir: Optional[Union[str, Path]] = None,
+    *,
+    clean_build_dir: bool = False,
 ):
     """
     setup function to find project directories, msg, and srv files and generate message and service files.
@@ -2212,6 +2229,7 @@ def setup(
         package_name: Name of specific package to setup (empty for all)
         build_type: Build type (Debug/Release)
         build_dir: Build directory path
+        clean_build_dir: Clear the publish build cache after validating the inputs.
         build_test_enabled: Whether to build tests
         raisin_march: Optional CPU target override for pure-CMake dependencies
         target: Build target (commands.sdk_target_config.TargetConfig). Defaults to
@@ -2285,19 +2303,40 @@ def setup(
         )
     )
 
+    # Resolve source conflicts before replacing any existing install or generated files.
+    pure_projects = [] if cross else _discover_pure_cmake_projects(
+        package_source_reference, packages_to_ignore, repos_to_ignore
+    )
+    ignored_for_discovery = set(packages_to_ignore) | {name for _, name, _, _ in pure_projects}
+    project_dirs = [f"src/{name}" for name in target.source_repositories] if cross else [src_dir]
+    project_directories = find_project_directories(
+        project_dirs, None, ignored_for_discovery, repos_to_ignore,
+        set(target.packages) if cross else packages_allowed,
+    )
+    if cross:
+        missing = sorted(set(target.packages) - {Path(p).name for p in project_directories})
+        if missing:
+            raise TargetConfigError(
+                f"Missing source package(s) {missing} required by SDK profile '{target.profile}'."
+            )
+    else:
+        guard_src_repo_release_yaml_dependencies(packages_to_ignore, repos_to_ignore)
+        project_names = _selected_project_names(project_directories, pure_projects)
+        deployment = _plan_install_packages(project_names, package_name)
+
     delete_directory(g.generated_dir)  # Delete the whole 'include' directory
     delete_directory(Path(g.script_directory) / install_dir)
     os.makedirs(Path(g.script_directory) / install_dir, exist_ok=True)
 
     if build_dir:
+        if clean_build_dir:
+            delete_directory(build_dir)
         os.makedirs(build_dir, exist_ok=True)
 
     if cross:
         deploy_target_interfaces(target, install_dir, source_packages, interface_sources)
     else:
-        deploy_install_packages()
-
-        guard_src_repo_release_yaml_dependencies(packages_to_ignore, repos_to_ignore)
+        deploy_install_packages(deployment=deployment)
 
         pure_cmake_built = build_pure_cmake_projects(
             install_dir,
@@ -2306,6 +2345,7 @@ def setup(
             packages_to_ignore,
             repos_to_ignore,
             raisin_march=raisin_march,
+            projects=pure_projects,
         )
         if pure_cmake_built:
             packages_to_ignore = list(
@@ -2340,11 +2380,12 @@ def setup(
         interface_repos_to_ignore, packages_allowed
     )[0]
 
-    project_dirs = [f"src/{name}" for name in target.source_repositories] if cross else [src_dir]
-    project_directories = find_project_directories(
-        project_dirs, install_dir, packages_to_ignore, repos_to_ignore,
-        set(target.packages) if cross else packages_allowed,
-    )
+    resource_projects = project_directories
+    if not cross:
+        # Unselected plugin sources must not overwrite the cached provider's settings.
+        inactive = runtime_prefix.BUNDLED_PLUGINS.difference(project_names)
+        resource_projects = [p for p in project_directories if Path(p).name not in inactive]
+    _copy_project_resources(resource_projects, install_dir)
     runtime_prefix.make_scripts_executable(Path(g.script_directory) / install_dir)
 
     # Track only outputs generated during this invocation for a package publish.
@@ -2405,6 +2446,7 @@ def setup(
             project_directories,
             build_dir,
             bool(build_test_enabled),
+            project_names=project_names,
             **(
                 {"generated_install_dir": (archive_generated_dir / "include").as_posix()}
                 if archive_generated_dir

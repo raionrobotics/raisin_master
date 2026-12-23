@@ -21,6 +21,7 @@ android_comm:
     - raisin
 
   packages:
+    - raisin_util
     - raisin_compat
     - raisin_encryption
     - raisin_empty_encryption
@@ -45,11 +46,6 @@ android_comm:
   # are used; these repositories' CMake projects and host binaries are not built.
   interface_repositories:
     - raisin_ros2_messages
-
-  # Header-only files needed by the public API whose owning package cannot be
-  # built for this target (raisin_util pulls in raisim).
-  extra_headers:
-    raisin_util/time.hpp: src/raisin/raisin_util/include/raisin_util/time.hpp
 
   cmake_options:
     CMAKE_POSITION_INDEPENDENT_CODE: "ON"

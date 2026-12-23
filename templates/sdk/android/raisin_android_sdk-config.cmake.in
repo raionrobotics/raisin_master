@@ -118,7 +118,7 @@ function(_raisin_sdk_load_packages)
     endif()
     if(NOT _loaded_root)
         foreach(_target IN ITEMS raisin_network raisin_thread_pool raisin_encryption
-                raisin_empty_encryption raisin_compat zstd::libzstd)
+                raisin_empty_encryption raisin_compat raisin_util zstd::libzstd)
             if(TARGET ${_target})
                 message(FATAL_ERROR "Target '${_target}' was defined outside the selected "
                         "Raisin SDK. Load the SDK before its bundled dependencies.")

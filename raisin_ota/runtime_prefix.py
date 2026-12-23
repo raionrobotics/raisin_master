@@ -24,10 +24,12 @@ whatever provisioning cloned, never updated by OTA; this package is pinned by
 the agent and arrives with it.
 """
 
+import filecmp
 import glob
 import os
 import shutil
 import stat
+from collections import defaultdict
 from pathlib import Path
 from typing import Collection, List
 
@@ -53,13 +55,141 @@ class RuntimePrefixError(ValueError):
         super().__init__("runtime_prefix_unverified:" + self.reason_code)
 
 
+# The dedicated packages also ship the recorder process and the evaluation
+# validator. Shared files must follow the preferred provider as a single set.
+_PLUGIN_PROVIDERS = {
+    "raisin_mcap_recorder_plugin": (
+        "raisin_mcap_recorder", "raisin_plugin", "raisin_mcap_recorder_plugin_process",
+    ),
+    "raisin_locomotion_eval_plugin": (
+        "raisin_eval_plugin", "raisin_test_plugin", "raisin_locomotion_eval_validate",
+    ),
+}
+BUNDLED_PLUGINS = frozenset(_PLUGIN_PROVIDERS)
+
+
+def _ships_plugin(root, name):
+    return (
+        (root / "lib" / f"lib{name}.so").is_file()
+        or (root / "lib" / f"lib{name}.dylib").is_file()
+        or (root / "bin" / f"{name}.dll").is_file()
+    )
+
+
+_PLUGIN_FOLDERS = ("include", "config", "resource", "scripts", "lib/cmake")
+
+
+def _check_shared_files(roots, folders):
+    """The loader selects a library by build type, but both read the same files."""
+    if len(roots) < 2:
+        return
+
+    def contents(root):
+        files = set()
+        for folder in folders:
+            path = root / folder
+            if path.is_file():
+                files.add(path.relative_to(root))
+            elif path.is_dir():
+                files.update(f.relative_to(root) for f in path.rglob("*") if f.is_file())
+        return files
+
+    first = roots[0]
+    expected = contents(first)
+    for other in roots[1:]:
+        actual = contents(other)
+        for relative in sorted(expected | actual):
+            if (relative not in expected or relative not in actual
+                    or not filecmp.cmp(first / relative, other / relative, shallow=False)):
+                raise ValueError(
+                    f"Conflicting {relative} in {first.parents[3].name}/{first.name} "
+                    f"and {other.parents[3].name}/{other.name}. "
+                    "Install matching packages for both build types."
+                )
+
+
+def _plugin_copy_filter(packages, source_plugins=()):
+    """Choose binaries per variant and shared plugin files independently of copy order."""
+    by_package = defaultdict(list)
+    for source in packages:
+        by_package[source.parents[3].name].append(source)
+
+    _check_shared_files(by_package["raisin"], (
+        "include/raisin_util/message.hpp", "include/raisin_network/logging.hpp",
+    ))
+    excluded = defaultdict(set)
+    for plugin, (owner, bundle, companion) in _PLUGIN_PROVIDERS.items():
+        dedicated, bundled = by_package[owner], by_package[bundle]
+        roots = dedicated + bundled
+        if not roots or (plugin not in source_plugins and len(roots) == 1):
+            continue
+
+        # Prefer a dedicated build, then Release within each provider. Only the
+        # libraries have variant-specific names. Settings and tools share one path.
+        roots.sort(key=lambda path: (path in bundled, path.name.lower() != "release", path))
+        names = (plugin, plugin + "_debug_build")
+        providers = {}
+        shared = None
+        if plugin not in source_plugins:
+            for root in roots:
+                for name in names:
+                    if _ships_plugin(root, name):
+                        providers.setdefault(name, root)
+                        shared = shared or root
+            if not providers:
+                continue
+            _check_shared_files(list(dict.fromkeys(providers.values())),
+                                [f"{folder}/{plugin}" for folder in _PLUGIN_FOLDERS])
+
+        for root in roots:
+            if root != shared:
+                for folder in _PLUGIN_FOLDERS:
+                    excluded[root / folder].add(plugin)
+                excluded[root / "bin"].update((companion, companion + ".exe"))
+            for name in names:
+                if providers.get(name) != root:
+                    excluded[root / "lib"].update(
+                        (f"lib{name}.so", f"lib{name}.dylib", f"{name}.lib")
+                    )
+                    excluded[root / "bin"].add(f"{name}.dll")
+
+    def ignore(directory, entries):
+        return excluded.get(Path(directory), ())
+
+    return ignore if excluded else None
+
+
+class PackageDeployment:
+    """Resolve the copy policy before the caller replaces a working prefix."""
+
+    def __init__(self, context: OtaContext, skip=(), *, source_plugins=()):
+        pattern = os.path.join(
+            context.workspace, "release", "install", "*",
+            context.os_type, context.os_version, context.architecture, "*",
+        )
+        self.sources = [
+            root for root in map(Path, glob.glob(pattern))
+            if root.is_dir() and root.parents[3].name not in skip
+        ]
+        self.ignore = _plugin_copy_filter(self.sources, source_plugins)
+
+    def copy_to(self, prefix: Path) -> List[Path]:
+        for source in self.sources:
+            shutil.copytree(source, prefix, dirs_exist_ok=True, ignore=self.ignore)
+        _make_executable(prefix / "bin")
+        return self.sources
+
+
 def deploy_packages(
-    context: OtaContext, prefix: Path, skip: Collection[str] = ()
+    context: OtaContext, prefix: Path, skip: Collection[str] = (),
+    *,
+    source_plugins: Collection[str] = (),
 ) -> List[Path]:
     """Copy every delivered package built for this platform into `prefix`.
 
     Build types of one package are merged into the same prefix. Packages named
-    in `skip` are left out.
+    in `skip` are left out. A selected source plugin replaces just its own
+    files when other plugins from the same binary package are still needed.
 
     Raises on the first copy that fails. A prefix missing packages and
     reported as deployed is a node that starts on half a release.
@@ -67,29 +197,7 @@ def deploy_packages(
     Returns:
         The package directories copied, in the order they were copied.
     """
-    pattern = os.path.join(
-        context.workspace,
-        "release",
-        "install",
-        "*",
-        context.os_type,
-        context.os_version,
-        context.architecture,
-        "*",
-    )
-    deployed = []
-    for source in glob.glob(pattern):
-        source = Path(source)
-        if not source.is_dir():
-            continue
-        # .../install/<package>/<os>/<os_version>/<arch>/<build_type>
-        if source.parents[3].name in skip:
-            continue
-        shutil.copytree(source, prefix, dirs_exist_ok=True)
-        deployed.append(source)
-
-    _make_executable(prefix / "bin")
-    return deployed
+    return PackageDeployment(context, skip, source_plugins=source_plugins).copy_to(prefix)
 
 
 def make_scripts_executable(prefix: Path) -> None:
@@ -133,12 +241,13 @@ def assemble(context: OtaContext, home: Path) -> List[Path]:
     Returns:
         The package directories copied.
     """
+    deployment = PackageDeployment(context)
     prefix = Path(context.workspace) / "install"
     if prefix.exists():
         shutil.rmtree(prefix)
     prefix.mkdir(parents=True)
 
-    deployed = deploy_packages(context, prefix)
+    deployed = deployment.copy_to(prefix)
     make_scripts_executable(prefix)
     copy_device_resources(prefix, home)
     return deployed
@@ -329,7 +438,7 @@ class _ManagedCopyFailure(Exception):
         self.error = error
 
 
-def _managed_copy(source, target):
+def _managed_copy(source, target, ignore=None):
     info = _managed_node(source)
     try:
         _managed_require(
@@ -344,7 +453,9 @@ def _managed_copy(source, target):
             except OSError as error:
                 raise _ManagedCopyFailure(error) from None
         try:
-            shutil.copytree(source, target, dirs_exist_ok=True, copy_function=copy_file)
+            shutil.copytree(
+                source, target, dirs_exist_ok=True, copy_function=copy_file, ignore=ignore
+            )
         except _ManagedCopyFailure as failure:
             raise failure.error from None
     else:
@@ -404,8 +515,9 @@ def populate_marked(
     plan = _managed_plan(context, selected_path, prefix, home, build_type)
     _managed_require(_managed_prefix(context, prefix, empty=True) == original, "output_changed")
     packages, copies, overlays, _ = plan
+    ignore = _plugin_copy_filter(packages)
     for source, target in copies:
-        _managed_copy(source, target)
+        _managed_copy(source, target, ignore)
     _managed_executables(prefix)
     for source, target in overlays:
         _managed_copy(source, target)

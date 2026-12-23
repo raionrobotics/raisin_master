@@ -128,7 +128,7 @@ def test_single_target_extracts_all_dependencies_and_ignores_unrelated_source(
     workspace, target
 ):
     workspace.source("test_plugin", dependencies=["unpublished_dependency"])
-    workspace.publish(target, dependencies=["raisin>=0.3.9", "robot_packages"])
+    workspace.publish(target, "0.2.29", dependencies=["raisin>=0.3.9", "robot_packages"])
     workspace.publish("raisin", "0.3.10", ["common>=0.1.2"])
     workspace.publish(
         "robot_packages", dependencies=["common>=0.1.2", "robot_libraries"]
@@ -155,7 +155,7 @@ def test_include_local_adds_source_dependencies_to_an_explicit_target(
     workspace, capsys
 ):
     workspace.source("test_plugin", dependencies=["plugin_library>=1.0.0"])
-    workspace.publish("raisin_gui", dependencies=["raisin>=0.3.9"])
+    workspace.publish("raisin_gui", "0.2.29", dependencies=["raisin>=0.3.9"])
     workspace.publish("raisin", "0.3.10")
     workspace.publish("plugin_library")
 
@@ -261,7 +261,7 @@ def test_compatible_local_dependency_is_logged_and_its_dependencies_are_resolved
     workspace, capsys, kind
 ):
     directory = getattr(workspace, kind)("raisin", "0.3.10", ["common>=0.1.2"])
-    workspace.publish("raisin_gui", dependencies=["raisin>=0.3.9"])
+    workspace.publish("raisin_gui", "0.2.29", dependencies=["raisin>=0.3.9"])
     workspace.publish("common", "0.1.2")
 
     assert install.install_command(["raisin_gui"], "release")
@@ -275,7 +275,7 @@ def test_compatible_local_dependency_is_logged_and_its_dependencies_are_resolved
 
 def test_incompatible_installed_dependency_is_replaced_from_ota(workspace, capsys):
     workspace.installed("raisin", "0.3.6")
-    workspace.publish("raisin_gui", dependencies=["raisin>=0.3.9"])
+    workspace.publish("raisin_gui", "0.2.29", dependencies=["raisin>=0.3.9"])
     workspace.publish("raisin", "0.3.10")
 
     assert install.install_command(["raisin_gui"], "release")
@@ -289,7 +289,7 @@ def test_strict_local_version_fails_instead_of_hiding_source_with_a_binary(
     workspace, capsys
 ):
     workspace.source("raisin", "0.3.6")
-    workspace.publish("raisin_gui", dependencies=["raisin>=0.3.9"])
+    workspace.publish("raisin_gui", "0.2.29", dependencies=["raisin>=0.3.9"])
     workspace.publish("raisin", "0.3.10")
 
     assert not install.install_command(
@@ -306,20 +306,297 @@ def test_strict_local_version_fails_instead_of_hiding_source_with_a_binary(
     assert "finished successfully" not in output
 
 
+@pytest.mark.parametrize("selected", ["raisin_test_plugin", "raisin_third_party_common"])
+@pytest.mark.parametrize("compatible", [False, True])
+def test_filtered_archive_checks_common_library_in_both_directions(workspace, selected, compatible):
+    previous = prepare_previous_tree(workspace)
+    live = workspace.root / "release/install"
+    common = "raisin_third_party_common"
+    plugin = "raisin_test_plugin"
+    workspace.installed(common, "0.1.7")
+    workspace.installed(plugin, "0.0.5", [f"{common}>=0.1.7"])
+    if selected == plugin:
+        workspace.publish(plugin, "0.0.4", [f"{common}==0.1.7" if compatible else f"{common}==0.1.2"])
+    else:
+        workspace.publish(common, "0.1.8" if compatible else "0.1.2")
+    result = ota.download_all_from_archive(
+        "release", live, archive_version="1.0.0",
+        package_filter=[selected], report_snapshot=False,
+    )
+    assert bool(result) == compatible
+    assert (live.resolve() != previous) == compatible
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize(
+    "core,robot,allowed",
+    [("0.6.4", "0.1.28", False), ("0.6.7", "0.1.29", False), ("0.6.8", "0.1.30", True)],
+)
+def test_archive_checks_consumer_requirements_before_switch(
+    workspace, monkeypatch, filtered, core, robot, allowed
+):
+    previous = prepare_previous_tree(workspace)
+    reports = []
+    monkeypatch.setattr(
+        ota, "report_software_snapshot", lambda *a, **kw: reports.append(kw) or True
+    )
+    workspace.publish(
+        "raisin_raibo2",
+        "0.1.19",
+        ["raisin>=0.6.8", "raisin_robot_packages>=0.1.30"],
+        manifest_hash="a" * 64,
+    )
+    live = workspace.root / "release/install"
+    for name, version in (("raisin", core), ("raisin_robot_packages", robot)):
+        workspace.installed(name, version)
+        if not filtered:
+            workspace.publish(name, version)
+    if filtered:
+        result = ota.download_all_from_archive(
+            "release", live, archive_version="1.0.0", package_filter=["raisin_raibo2"]
+        )
+    else:
+        prepared = ota.prepare_archive_install("release", live, archive_version="1.0.0")
+        result = ota.commit_prepared_install(prepared)
+    assert bool(result) == allowed
+    assert bool(reports) == allowed
+    assert (live.resolve() != previous) == allowed
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize(
+    "version,requirement,allowed",
+    [
+        ("0.6.6", "raisin>= 0.6.8,<0.7", False),
+        ("0.6.8", "raisin >= 0.6.8", True),
+        ("0.6.6", "raisin>= 0.6.8 <0.7", False),
+        ("0.6.8", "raisin>= 0.6.8 <0.7", True),
+        ("0.7.0", "raisin>=0.6.8, < 0.7", False),
+        ("0.6.8", "raisin>=0.6.8,invalid", False),
+        ("0.6.8", "raisin>=0.6.8,,<0.7", False),
+    ],
+)
+def test_archive_checks_entire_constraint(workspace, version, requirement, allowed, filtered):
+    previous = prepare_previous_tree(workspace)
+    workspace.installed("raisin", version)
+    workspace.publish("plugin", "0.1.2", [requirement])
+    if not filtered:
+        workspace.publish("raisin", version)
+    live = workspace.root / "release/install"
+    result = ota.download_all_from_archive(
+        "release", live, archive_version="1.0.0",
+        package_filter=["plugin"] if filtered else None, report_snapshot=False,
+    )
+    assert bool(result) == allowed
+    assert (live.resolve() != previous) == allowed
+
+
+@pytest.mark.parametrize(
+    "core,robot,allowed",
+    [("0.6.8", "0.1.29", False), ("0.6.7", "0.1.29", True), ("0.6.8", "0.1.30", True)],
+)
+def test_filtered_consumer_checks_its_runtime_pair(workspace, core, robot, allowed):
+    previous = prepare_previous_tree(workspace)
+    workspace.installed("raisin", core)
+    workspace.installed("raisin_robot_packages", robot)
+    workspace.publish("raisin_raibo2", "0.1.18", ["raisin>=0.6.1", "raisin_robot_packages>=0.1.28"])
+    live = workspace.root / "release/install"
+    result = ota.download_all_from_archive(
+        "release", live, archive_version="1.0.0",
+        package_filter=["raisin_raibo2"], report_snapshot=False,
+    )
+    assert bool(result) == allowed
+    assert (live.resolve() != previous) == allowed
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize(
+    "core,robot,allowed",
+    [(None, None, True), (None, "0.1.28", False), ("0.6.7", "0.1.29", False), ("0.6.8", "0.1.30", True)],
+)
+def test_active_sources_cannot_hide_stale_cached_providers(workspace, reuse, core, robot, allowed):
+    workspace.source("raisin", "0.6.8")
+    workspace.source("raisin_robot_packages", "0.1.30", ["raisin>=0.6.8"])
+    if core:
+        workspace.installed("raisin", core)
+    if robot:
+        workspace.installed("raisin_robot_packages", robot)
+    provide = workspace.installed if reuse else workspace.publish
+    provide("raisin_raibo2", "0.1.19", ["raisin>=0.6.8", "raisin_robot_packages>=0.1.30"])
+    assert install.install_command(["raisin_raibo2"], "release") == allowed
+    assert workspace.package_dir("raisin_raibo2").exists() == (reuse or allowed)
+    if reuse:
+        assert not workspace.transfers
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_archive_rollback_checks_retained_consumer(workspace, filtered):
+    previous = prepare_previous_tree(workspace)
+    workspace.installed("raisin", "0.6.8")
+    workspace.installed("plugin", "1.0.0", ["raisin>=0.6.8"])
+    workspace.publish("raisin", "0.6.6")
+    live = workspace.root / "release/install"
+    assert not ota.download_all_from_archive(
+        "release",
+        live,
+        archive_version="1.0.0",
+        package_filter=["raisin"] if filtered else None,
+        report_snapshot=False,
+    )
+    assert live.resolve() == previous
+
+
+def test_archive_does_not_drop_a_scalar_runtime_requirement(workspace):
+    previous = prepare_previous_tree(workspace)
+    workspace.installed("raisin", "0.6.4")
+    workspace.publish("plugin", "1.0.0")
+    live = workspace.root / "release/install"
+    prepared = ota.prepare_archive_install(
+        "release", live, archive_version="1.0.0", report_snapshot=False
+    )
+    directory = ota._ctx().package_dir(prepared.staging, "plugin", "release")
+    (directory / "release.yaml").write_text(
+        "version: 1.0.0\ndependencies: raisin>=0.6.8\n", encoding="utf-8"
+    )
+    assert not ota.commit_prepared_install(prepared)
+    assert live.resolve() == previous
+
+
+def test_archive_keeps_manual_package_with_null_dependencies(workspace):
+    previous = prepare_previous_tree(workspace)
+    manual = workspace.installed("manual")
+    (manual / "release.yaml").write_text(
+        "version: 1.0.0\ndependencies: null\n", encoding="utf-8"
+    )
+    workspace.publish("raisin", "0.6.8")
+    live = workspace.root / "release/install"
+    assert ota.download_all_from_archive(
+        "release", live, archive_version="1.0.0", report_snapshot=False
+    )
+    assert live.resolve() != previous
+    assert (workspace.package_dir("manual") / "release.yaml").is_file()
+
+
+def test_unrelated_install_does_not_validate_unselected_sources(workspace):
+    workspace.source("raisin", "0.6.8")
+    workspace.source("raisin_robot_packages", "0.1.28")
+    workspace.publish("messages", "0.1.0")
+
+    assert install.install_command(["messages"], "release")
+    assert workspace.transfers == ["messages"]
+    assert workspace.package_dir("messages").is_dir()
+
+
+@pytest.mark.parametrize("target", ["raisin_robot_packages", "consumer"])
+def test_cached_mixed_versions_are_checked_without_downloads(workspace, target):
+    workspace.installed("raisin", "0.6.8")
+    workspace.installed("raisin_robot_packages", "0.1.28", ["raisin>=0.6.4"])
+    workspace.installed("consumer", "1.0.0", ["raisin_robot_packages"])
+
+    assert not install.install_command([target], "release")
+    assert not workspace.transfers
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_source_consumer_does_not_hide_a_retained_binary_pin(workspace, compatible):
+    previous = prepare_previous_tree(workspace)
+    common = "raisin_third_party_common"
+    plugin = "raisin_test_plugin"
+    requirement = f"{common}>=0.1.2" if compatible else f"{common}==0.1.2"
+    workspace.installed(common, "0.1.2")
+    workspace.installed(plugin, "0.0.4", [requirement])
+    workspace.source(plugin, "0.0.5", [f"{common}>=0.1.7"])
+    workspace.publish(common, "0.1.7")
+
+    assert install.install_command([common], "release", upgrade=True) == compatible
+    assert ((workspace.root / "release/install").resolve() != previous) == compatible
+
+
+def test_core_rollback_keeps_a_cached_consumer_compatible_under_its_checkout(workspace):
+    previous = prepare_previous_tree(workspace)
+    requirements = ["raisin>=0.6.8", "raisin_robot_packages>=0.1.30"]
+    workspace.installed("raisin_test_plugin", "0.0.5", requirements)
+    workspace.source("raisin_test_plugin", "0.0.5", requirements)
+    workspace.installed("raisin", "0.6.8")
+    workspace.installed("raisin_robot_packages", "0.1.30")
+    workspace.publish("raisin", "0.6.7")
+    workspace.publish("raisin_robot_packages", "0.1.29")
+    assert not install.install_command(
+        ["raisin", "raisin_robot_packages"], "release", tag="rollback", strict_local_version=True
+    )
+    assert (workspace.root / "release/install").resolve() == previous
+
+
+def test_active_core_does_not_hide_incompatible_cached_binaries(workspace, capsys):
+    workspace.source("raisin", "0.6.8")
+    workspace.installed("raisin", "0.6.6")
+    workspace.publish("raisin_robot_packages", "0.1.30", ["raisin>=0.6.8"])
+
+    assert not install.install_command(["raisin_robot_packages"], "release")
+    assert "Cached binaries are incompatible" in capsys.readouterr().out
+    assert not workspace.package_dir("raisin_robot_packages").exists()
+
+
+@pytest.mark.parametrize("download", [False, True])
+def test_reused_robot_binary_cannot_mix_with_active_core(workspace, download):
+    workspace.installed("raisin_robot_packages", "0.1.28", ["raisin>=0.6.4"])
+    workspace.installed("raisin", "0.6.6")
+    workspace.source("raisin", "0.6.8", ["messages"] if download else [])
+    workspace.publish("messages")
+
+    assert not install.install_command(["raisin_robot_packages"], "release")
+    assert workspace.transfers == (["messages"] if download else [])
+    assert not workspace.package_dir("messages").exists()
+
+
+def test_explicit_core_install_checks_active_robot_source(workspace):
+    workspace.source("raisin_robot_packages", "0.1.28")
+    workspace.publish("raisin", "0.6.8")
+
+    assert not install.install_command(["raisin"], "release")
+    assert not workspace.package_dir("raisin").exists()
+
+
+def test_ignored_robot_source_does_not_block_core_install(workspace, monkeypatch):
+    workspace.source("raisin_robot_packages", "0.1.28")
+    workspace.publish("raisin", "0.6.8")
+    monkeypatch.setattr(
+        install, "load_configuration", lambda: ({}, "user", [], ["raisin_robot_packages"])
+    )
+
+    assert install.install_command(["raisin"], "release")
+
+
+@pytest.mark.parametrize("source_version", ["0.3.6", None, "working-tree"])
+def test_gui_install_rejects_incompatible_or_unverifiable_local_core(
+    workspace, capsys, source_version
+):
+    workspace.source("raisin", source_version)
+    workspace.publish("raisin_gui", "0.2.31", ["raisin>=0.6.8"])
+
+    assert not install.install_command(["raisin_gui"], "release")
+    assert not workspace.package_dir("raisin_gui").exists()
+    output = capsys.readouterr().out
+    if source_version == "0.3.6":
+        assert "Cannot combine raisin 0.3.6 with raisin_gui 0.2.31" in output
+    else:
+        assert "Cannot verify fatal handler compatibility" in output
+
+
 @pytest.mark.parametrize("source_version", ["0.3.6", None, "working-tree"])
 def test_default_keeps_mismatched_source_and_installs_all_other_dependencies(
     workspace, capsys, source_version
 ):
     source = workspace.source("raisin", source_version, ["source_helper"])
     manifest_before = (source / "release.yaml").read_bytes()
-    workspace.publish("raisin_gui", dependencies=["raisin>=0.3.9", "gui_helper"])
+    workspace.publish("sample_gui", dependencies=["raisin>=0.3.9", "gui_helper"])
     workspace.publish("raisin", "0.3.10", ["binary_only_helper"])
     workspace.publish("source_helper")
     workspace.publish("gui_helper")
 
-    assert install.install_command(["raisin_gui"], "release", tag="latest")
+    assert install.install_command(["sample_gui"], "release", tag="latest")
 
-    assert workspace.transfers == ["raisin_gui", "gui_helper", "source_helper"]
+    assert workspace.transfers == ["sample_gui", "gui_helper", "source_helper"]
     assert not workspace.package_dir("raisin").exists()
     assert (source / "release.yaml").read_bytes() == manifest_before
     output = capsys.readouterr().out
@@ -715,11 +992,7 @@ def test_source_only_install_does_not_create_a_version_or_query_ota(workspace):
     assert not (workspace.root / "release").exists()
 
 
-@pytest.mark.parametrize("returned_version", ["0.5.0", "2.0.0"])
-def test_timestamp_download_is_validated_before_activation(
-    workspace, monkeypatch, returned_version
-):
-    previous = prepare_previous_tree(workspace)
+def mock_timestamp_blob(workspace, monkeypatch, previous, returned_version, dependencies):
     monkeypatch.setattr(ota, "_get_auth_context", lambda: ("https://ota.invalid", {}))
     monkeypatch.setattr(ota, "_fetch_package_id_by_name", lambda name: name)
     response = SimpleNamespace(
@@ -734,12 +1007,52 @@ def test_timestamp_download_is_validated_before_activation(
         with zipfile.ZipFile(target, "w") as archive:
             archive.writestr(
                 "release.yaml",
-                yaml.safe_dump({"version": returned_version, "dependencies": []}),
+                yaml.safe_dump({"version": returned_version, "dependencies": dependencies}),
             )
             archive.writestr("payload.txt", f"gui=={returned_version}")
         return True
 
     monkeypatch.setattr(ota, "_download_blob_by_hash", timestamp_blob)
+
+
+@pytest.mark.parametrize("timestamp", [False, True])
+@pytest.mark.parametrize("core,allowed", [(None, False), ("0.6.4", False), ("0.6.8", True)])
+def test_direct_download_checks_runtime_before_activation(
+    workspace, monkeypatch, timestamp, core, allowed
+):
+    previous = prepare_previous_tree(workspace)
+    if core:
+        workspace.installed("raisin", core)
+    live = workspace.root / "release/install"
+    dependencies = ["raisin>=0.6.8"]
+    if timestamp:
+        mock_timestamp_blob(workspace, monkeypatch, previous, "0.1.2", dependencies)
+        result = ota.download_package_at_timestamp("plugin", "2026-01-01", "release", live)
+    else:
+        workspace.publish("plugin", "0.1.2", dependencies)
+        result = ota.download_package("plugin", "", "release", live, archive_version="1.0.0")
+    assert bool(result) == allowed
+    assert (live.resolve() != previous) == allowed
+    assert workspace.package_dir("plugin").exists() == allowed
+
+
+def test_archive_rejects_comparison_split_by_yaml_flow_list(workspace):
+    previous = prepare_previous_tree(workspace)
+    workspace.publish("raisin", "0.6.8")
+    workspace.publish("plugin", "0.1.2", yaml.safe_load("[raisin>=0.6.1,<0.6.8]"))
+    live = workspace.root / "release/install"
+    assert not ota.download_all_from_archive(
+        "release", live, archive_version="1.0.0", report_snapshot=False
+    )
+    assert live.resolve() == previous
+
+
+@pytest.mark.parametrize("returned_version", ["0.5.0", "2.0.0"])
+def test_timestamp_download_is_validated_before_activation(
+    workspace, monkeypatch, returned_version
+):
+    previous = prepare_previous_tree(workspace)
+    mock_timestamp_blob(workspace, monkeypatch, previous, returned_version, [])
     success = install.install_command(["gui>=1"], "release", at_timestamp="2026-01-01")
     assert success == (returned_version == "2.0.0")
     if success:

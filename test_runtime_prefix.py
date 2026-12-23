@@ -13,6 +13,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -61,6 +62,114 @@ class RuntimePrefixTestCase(unittest.TestCase):
 
 
 class TestDeployPackages(RuntimePrefixTestCase):
+    def test_a_dedicated_library_only_replaces_the_same_build_variant(self):
+        for plugin, owner, bundle, companion in (
+            ("raisin_mcap_recorder_plugin", "raisin_mcap_recorder", "raisin_plugin",
+             "raisin_mcap_recorder_plugin_process"),
+            ("raisin_locomotion_eval_plugin", "raisin_eval_plugin", "raisin_test_plugin",
+             "raisin_locomotion_eval_validate"),
+        ):
+            for build, fallback in (("debug", "release"), ("release", "debug")):
+                def files(kind, provider):
+                    stem = plugin + ("_debug_build" if kind == "debug" else "")
+                    return dict.fromkeys([
+                        f"lib/lib{stem}.so", f"lib/lib{stem}.dylib",
+                        f"bin/{stem}.dll", f"lib/{stem}.lib",
+                    ], provider)
+
+                shared = {f"config/{plugin}/config/params.yaml": "same settings"}
+                tool = {f"bin/{companion}": owner}
+                main = self.a_delivered_package(owner, {
+                    **files(build, owner), **shared, **tool,
+                }, build)
+                other = self.a_delivered_package(bundle, {
+                    **files(fallback, bundle), **shared,
+                }, fallback)
+                for i, order in enumerate(((main, other), (other, main))):
+                    dest = self.workspace / f"{plugin}-{build}-{i}"
+                    with patch.object(runtime_prefix.glob, "glob", return_value=order):
+                        runtime_prefix.deploy_packages(self.context, dest)
+                    expected = {**files(build, owner), **files(fallback, bundle),
+                                **shared, **tool}
+                    for path, provider in expected.items():
+                        self.assertEqual((dest / path).read_text(), provider)
+
+    def test_different_core_logging_headers_are_rejected_in_either_copy_order(self):
+        header = "include/raisin_util/message.hpp"
+        old = self.a_delivered_package("raisin", {header: "RaiSim"}, "debug")
+        current = self.a_delivered_package("raisin", {header: "RNINFO"})
+        for order in ((old, current), (current, old)):
+            with patch.object(runtime_prefix.glob, "glob", return_value=order):
+                with self.assertRaisesRegex(ValueError, "message.hpp"):
+                    runtime_prefix.deploy_packages(self.context, self.prefix)
+                self.assertFalse(self.prefix.exists())
+        (old / header).write_text("RNINFO")
+        runtime_prefix.deploy_packages(self.context, self.prefix)
+        self.assertEqual(self.read(header), "RNINFO")
+
+    def test_mixed_builds_with_different_settings_preserve_the_live_prefix(self):
+        plugin = "raisin_locomotion_eval_plugin"
+        settings = f"config/{plugin}/config/params.yaml"
+        self.a_delivered_package("raisin_eval_plugin", {
+            f"lib/lib{plugin}.so": "release", settings: "vel_threshold_floor_lin: 0.20",
+        })
+        self.a_delivered_package("raisin_test_plugin", {
+            f"lib/lib{plugin}_debug_build.so": "debug", settings: "vel_threshold_floor_lin: 0.05",
+        }, "debug")
+        self.prefix.mkdir()
+        previous = self.prefix / "previous"
+        previous.touch()
+        with self.assertRaisesRegex(ValueError, plugin):
+            runtime_prefix.assemble(self.context, self.home)
+        self.assertEqual(list(self.prefix.iterdir()), [previous])
+
+    def test_dedicated_plugin_owns_its_tree_in_either_copy_order(self):
+        for plugin, owner, bundle in (
+            ("raisin_mcap_recorder_plugin", "raisin_mcap_recorder", "raisin_plugin"),
+            ("raisin_locomotion_eval_plugin", "raisin_eval_plugin", "raisin_test_plugin"),
+        ):
+            files = [f"lib/lib{plugin}.so", f"include/{plugin}/api.hpp",
+                     f"config/{plugin}/config/params.yaml", f"scripts/{plugin}/tools.py"]
+            main = self.a_delivered_package(owner, dict.fromkeys(files, "dedicated"))
+            other = self.a_delivered_package(bundle, {
+                **dict.fromkeys(files, "bundled"),
+                f"scripts/{plugin}/obsolete.sh": "obsolete",
+                f"lib/lib{plugin}_helper.so": "keep",
+                "config/other/foo": "keep",
+            })
+            for i, order in enumerate(((main, other), (other, main))):
+                dest = self.workspace / f"{plugin}-{i}"
+                with patch.object(runtime_prefix.glob, "glob", return_value=order):
+                    runtime_prefix.deploy_packages(self.context, dest)
+                for file in files:
+                    self.assertEqual((dest / file).read_text(), "dedicated")
+                self.assertFalse((dest / "scripts" / plugin / "obsolete.sh").exists())
+                self.assertEqual((dest / f"lib/lib{plugin}_helper.so").read_text(), "keep")
+                self.assertEqual((dest / "config/other/foo").read_text(), "keep")
+
+    def test_absent_or_skipped_owner_does_not_hide_a_bundled_plugin(self):
+        lib = "lib/libraisin_mcap_recorder_plugin.so"
+        self.a_delivered_package("raisin_plugin", {lib: "bundled"})
+        runtime_prefix.deploy_packages(self.context, self.prefix)
+        self.assertEqual(self.read(lib), "bundled")
+        self.a_delivered_package("raisin_mcap_recorder", {lib: "dedicated"})
+        dest = self.workspace / "skipped"
+        runtime_prefix.deploy_packages(self.context, dest, skip={"raisin_mcap_recorder"})
+        self.assertEqual((dest / lib).read_text(), "bundled")
+
+    def test_older_evaluation_package_without_the_plugin_keeps_the_test_version(self):
+        plugin = "raisin_locomotion_eval_plugin"
+        lib = f"lib/lib{plugin}.so"
+        config = f"config/{plugin}/config/params.yaml"
+        self.a_delivered_package("raisin_test_plugin", {lib: "test", config: "test"})
+        self.a_delivered_package("raisin_eval_plugin", {
+            config: "old", "lib/libraisin_eval_core.so": "keep",
+        })
+        runtime_prefix.deploy_packages(self.context, self.prefix)
+        self.assertEqual(self.read(lib), "test")
+        self.assertEqual(self.read(config), "test")
+        self.assertEqual(self.read("lib/libraisin_eval_core.so"), "keep")
+
     def test_every_package_for_this_platform_is_merged_into_the_prefix(self):
         self.a_delivered_package("raisin", {"lib/libraisin.so": "raisin"})
         self.a_delivered_package(

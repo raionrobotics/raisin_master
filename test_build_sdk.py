@@ -87,6 +87,21 @@ class BuildSdkCommandTest(unittest.TestCase):
                 if archive_enabled:
                     stages.archive.assert_called_once_with(target)
 
+    def test_older_core_keeps_header_only_time_and_an_isolated_sdk_prefix(self):
+        from commands.build_sdk import android_target_for_core
+
+        current = tc.resolve_android_target(ndk=str(self.ndk))
+        for version in ("0.6.4", "0.6.6", "0.6.7"):
+            legacy = android_target_for_core(current, version)
+            self.assertNotIn("raisin_util", legacy.packages)
+            self.assertIn("raisin_util/time.hpp", legacy.extra_headers)
+            self.assertNotEqual(current.install_dir(), legacy.install_dir())
+        self.assertIn("raisin_util", current.packages)
+        for version in ("0.6.8", "0.6.10"):
+            self.assertEqual(android_target_for_core(current, version), current)
+        with self.assertRaises(tc.TargetConfigError):
+            android_target_for_core(current, "bad-version")
+
     def test_profile_listing_needs_no_toolchain_or_build(self):
         with patch("commands.sdk_target_config.discover_ndk") as ndk, \
                 patch("commands.setup.setup") as setup, \
@@ -236,6 +251,21 @@ class SdkDependenciesTest(unittest.TestCase):
         self.add_release()
         with self.assertRaisesRegex(tc.TargetConfigError, "requires active source"):
             self.prepare(ignored_repos=("raisin",))
+
+    def test_excluding_a_required_sdk_path_preserves_existing_outputs(self):
+        self.add_source()
+        marker = self.target.install_dir() / "raisin_sdk.json"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("previous SDK")
+        for path, package in (
+            ("raisin_ros2_messages/messages/std_msgs", "std_msgs"),
+            ("raisin_ros2_messages/messages", "std_msgs"),
+            ("raisin/raisin_network", "raisin_network"),
+        ):
+            with self.subTest(path=path), patch("commands.setup.get_packages_to_ignore", return_value=[path]):
+                with self.assertRaisesRegex(tc.TargetConfigError, package):
+                    self.prepare()
+                self.assertEqual(marker.read_text(), "previous SDK")
 
     def test_incomplete_message_source_is_rejected_before_deployment(self):
         (self.root / "src/raisin_ros2_messages").mkdir()
@@ -457,7 +487,6 @@ class ProfileValidationTest(unittest.TestCase):
             "raisin_parameter",
             "raisin_shared_memory",
             "websocketpp",
-            "raisin_util",
         ):
             self.assertNotIn(excluded, packages)
 
@@ -481,8 +510,8 @@ class ProfileValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(tc.TargetConfigError, "Android SDK profiles currently require"):
             tc.validate_profile("bad", profile)
 
-    def test_lite_profile_requires_compat_and_empty_encryption(self):
-        for package in ("raisin_compat", "raisin_empty_encryption"):
+    def test_lite_profile_requires_compat_logger_and_empty_encryption(self):
+        for package in ("raisin_compat", "raisin_util", "raisin_empty_encryption"):
             profile = json.loads(json.dumps(self.profile))
             profile["packages"].remove(package)
             with self.assertRaisesRegex(tc.TargetConfigError, package):
@@ -518,7 +547,7 @@ class DependencyClosureTest(unittest.TestCase):
         self.assertIn("websocketpp", found)
 
     def test_allowlist_prunes_them_from_discovery(self):
-        allowed = {"raisin_network", "raisin_thread_pool", "raisin_compat"}
+        allowed = {"raisin_network", "raisin_thread_pool", "raisin_compat", "raisin_util"}
         with tempfile.TemporaryDirectory() as tmp:
             found = self.setup.find_project_directories(
                 ["src"], tmp, packages_allowed=allowed
@@ -532,6 +561,7 @@ class DependencyClosureTest(unittest.TestCase):
             "raisin_network",
             "raisin_thread_pool",
             "raisin_compat",
+            "raisin_util",
             "raisin_encryption",
             "raisin_empty_encryption",
         }
@@ -572,13 +602,14 @@ class DependencyClosureTest(unittest.TestCase):
         added = re.findall(r'^add_subdirectory\("([^"]+)"\s', text, re.MULTILINE)
         names = {Path(p).name for p in added}
         self.assertIn("raisin_network", names)
+        self.assertIn("raisin_util", names)
         self.assertIn("zstd", names)
         zstd_source = str(SCRIPT_DIR / "src/raisin_third_party_common/zstd")
         self.assertIn(zstd_source, added)
         self.assertLess(added.index(zstd_source), added.index(str(self.network_cmake.parent)))
         self.assertNotIn(str(SCRIPT_DIR / "third_party"), text)
         for excluded in ("raisin_data_logger", "raisin_parameter",
-                         "raisin_shared_memory", "raisin_util"):
+                         "raisin_shared_memory"):
             self.assertNotIn(excluded, names)
 
         # Out-of-tree sources need an explicit binary directory.
@@ -600,6 +631,7 @@ class DependencyClosureTest(unittest.TestCase):
             "raisin_network",
             "raisin_thread_pool",
             "raisin_compat",
+            "raisin_util",
             "raisin_encryption",
             "raisin_empty_encryption",
         }
@@ -611,6 +643,7 @@ class DependencyClosureTest(unittest.TestCase):
         order = self.setup.topological_sort(graph, list(graph.keys()))
         self.assertLess(order.index("raisin_thread_pool"), order.index("raisin_network"))
         self.assertLess(order.index("raisin_compat"), order.index("raisin_thread_pool"))
+        self.assertLess(order.index("raisin_util"), order.index("raisin_thread_pool"))
 
 
 class OutputIsolationTest(unittest.TestCase):
@@ -783,7 +816,7 @@ class SdkMetadataTest(unittest.TestCase):
             "STL": "c++_shared",
             "NDK_VERSION": FAKE_NDK_VERSION,
             "BUILD_TYPE": "RelWithDebInfo",
-            "BUNDLED_PACKAGES": "raisin_network;raisin_thread_pool",
+            "BUNDLED_PACKAGES": "raisin_network;raisin_thread_pool;raisin_util",
         }
         rendered = self.android._render_template(
             "android", "raisin_android_sdk-config.cmake.in", values
@@ -837,20 +870,25 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 include("{(self.native / 'CMakeLists.txt').as_posix()}")
 get_target_property(_network raisin_network IMPORTED_LOCATION)
 get_target_property(_pool raisin_thread_pool IMPORTED_LOCATION)
-file(WRITE "${{CMAKE_BINARY_DIR}}/selected.txt" "${{_network}}\\n${{_pool}}\\n")
+get_target_property(_util raisin_util IMPORTED_LOCATION)
+file(WRITE "${{CMAKE_BINARY_DIR}}/selected.txt" "${{_network}}\\n${{_pool}}\\n${{_util}}\\n")
 ''')
 
-    def sdk(self, name, protocol=1104, ndk_version=FAKE_NDK_VERSION, stl="c++_shared"):
+    def sdk(self, name, protocol=None, ndk_version=FAKE_NDK_VERSION, stl="c++_shared"):
         from commands.build_sdk import _render_template
+        if protocol is None:
+            native_cmake = (self.native / "CMakeLists.txt").read_text()
+            protocol = int(re.search(r"RAISIN_EXPECTED_PROTOCOL_VERSION\s+(\d+)", native_cmake)[1])
         prefix = self.root / name
         (prefix / "lib").mkdir(parents=True)
         (prefix / "include").mkdir()
-        for package in ("raisin_network", "raisin_thread_pool"):
+        for package in ("raisin_network", "raisin_thread_pool", "raisin_util"):
             directory = prefix / "lib/cmake" / package
             directory.mkdir(parents=True)
             (prefix / "lib" / f"lib{package}.so").write_bytes(b"")
             dependencies = (
                 "find_package(raisin_thread_pool REQUIRED CONFIG)\n"
+                "find_package(raisin_util REQUIRED CONFIG)\n"
                 if package == "raisin_network" else ""
             )
             (directory / f"{package}Config.cmake").write_text(dependencies + f'''
@@ -867,7 +905,7 @@ set_target_properties({package} PROPERTIES
             "PROTOCOL_VERSION": protocol, "PROFILE": "android_comm",
             "ABI": "arm64-v8a", "API_LEVEL": 24, "STL": stl,
             "NDK_VERSION": ndk_version, "BUILD_TYPE": "RelWithDebInfo",
-            "BUNDLED_PACKAGES": "raisin_network;raisin_thread_pool",
+            "BUNDLED_PACKAGES": "raisin_network;raisin_thread_pool;raisin_util",
         }
         (directory / "raisin_android_sdkConfig.cmake").write_text(
             _render_template("android", "raisin_android_sdk-config.cmake.in", values)
@@ -894,6 +932,7 @@ set_target_properties({package} PROPERTIES
         self.assertEqual(locations, [
             str(second / "lib/libraisin_network.so"),
             str(second / "lib/libraisin_thread_pool.so"),
+            str(second / "lib/libraisin_util.so"),
         ])
 
     def test_switching_to_incompatible_protocol_is_not_masked_by_cache(self):
@@ -976,6 +1015,25 @@ class InstalledSdkTest(unittest.TestCase):
         self.assertTrue(list(jni.glob("*.so")))
         for library in (self.prefix / "lib").glob("*.so"):
             self.assertTrue((jni / library.name).is_file(), library.name)
+
+    def test_lite_sdk_installs_only_the_logger_and_time_headers_from_util(self):
+        if self.metadata["features"][tc.CORE_VARIANT_OPTION] != "lite":
+            self.skipTest("requires a Lite SDK")
+        from packaging.version import Version
+
+        shared = Version(self.metadata["sdk"]["version"]) >= Version("0.6.8")
+        debug = self.metadata["target"]["build_type"].lower() == "debug"
+        library = "libraisin_util_debug_build.so" if debug else "libraisin_util.so"
+        installed = {p.name for p in (self.prefix / "lib").glob("libraisin_util*.so")}
+        self.assertEqual(installed, {library} if shared else set())
+        config = self.prefix / "lib/cmake/raisin_util/raisin_utilConfig.cmake"
+        self.assertEqual(config.is_file(), shared)
+        self.assertEqual("raisin_util" in self.metadata["packages"], shared)
+        headers = self.prefix / "include/raisin_util"
+        expected = {"time.hpp", "simulated_time.hpp"}
+        if shared:
+            expected.add("message.hpp")
+        self.assertEqual({p.name for p in headers.glob("*.hpp")}, expected)
 
     def test_sdk_is_relocatable(self):
         # Nothing in the SDK may point back into the workspace that built it.

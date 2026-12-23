@@ -70,9 +70,23 @@ def _discover_repo_dirs(src_dir: Path, repos_to_ignore: Set[str]) -> List[Path]:
     return sorted(repos, key=lambda p: p.name)
 
 
+def is_ignored_package(root, packages_to_ignore):
+    """A basename excludes all copies. A src-relative path excludes one provider."""
+    if not packages_to_ignore:
+        return False
+    path = Path(root)
+    src = Path(g.script_directory) / "src"
+    return path.name in packages_to_ignore or (
+        path.is_relative_to(src) and path.relative_to(src).as_posix() in packages_to_ignore
+    )
+
+
 def _find_package_dirs(repo_dir: Path, packages_to_ignore: Set[str]) -> List[Path]:
     candidates: List[Path] = []
     for root, dirs, files in os.walk(repo_dir):
+        if is_ignored_package(root, packages_to_ignore):
+            dirs.clear()
+            continue
         dirs[:] = [
             d
             for d in dirs
@@ -84,7 +98,6 @@ def _find_package_dirs(repo_dir: Path, packages_to_ignore: Set[str]) -> List[Pat
                 "cmake-build-release",
                 "__pycache__",
             }
-            and d not in packages_to_ignore
         ]
         if "CMakeLists.txt" in files:
             candidates.append(Path(root))
