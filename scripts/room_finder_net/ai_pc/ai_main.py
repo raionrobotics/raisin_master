@@ -7,6 +7,8 @@ policy ...) with raisin_network as the only middleware -- no ROS 2 anywhere.
   this process: perception + finder in one process, the goal is sent as a service call to the robot gateway.
 
   ai_main.py --target 3018 --robot-id <robot nickname> --gateway-id room_finder_gw [--iface eth0 ...]
+  ai_main.py --standby ...        cameras, models and servers come up first, then a room number per line on stdin starts a search
+                                  (standby.py; robot_pc/room_finder.sh starts everything from the robot PC)
 """
 import argparse
 import bisect
@@ -152,7 +154,21 @@ def install_dummy_vlm():
     logging.warning("DUMMY VLM: no OpenAI calls; room numbers cannot be read through the VLM")
 
 
-def wait_servers(servers):
+def finder_view(s, last):
+    """what the map page shows of a finder status. The final one (DONE) is the search result: it calls time and path elapsed_s / path_len_m and
+    has no log, so the page went blank there just when the room was found"""
+    v = {k: s.get(k) for k in ("state", "target", "elapsed", "path_len", "item", "hint", "found", "label_xy")}
+    for k, k_done in (("elapsed", "elapsed_s"), ("path_len", "path_len_m")):
+        if v[k] is None:
+            v[k] = s.get(k_done)
+    log = s.get("log")
+    if log is None and last is not None and last.get("target") == v["target"]:
+        log = last.get("log")
+    v["log"] = (log or [])[-6:]
+    return v
+
+
+def wait_servers(servers, tell=None):
     """block until every (name, http url) accepts a TCP connection; '' = not used. One command for both servers is in the README."""
     import socket
     import urllib.parse
@@ -169,6 +185,8 @@ def wait_servers(servers):
                 if n % 10 == 0:
                     logging.error("%s server not running at %s: start it (README 'Real robot runs'); waiting ..." % (name, url))
                 n += 1
+                if tell is not None and n == 40:       # GDINO needs ~15 s
+                    tell("  %s 서버가 켜지지 않아 기다리는 중입니다. 오래 걸리면 Ctrl-C로 끄고 다시 실행하세요." % name)
                 time.sleep(1.0)
         if n:
             logging.info("%s server up at %s" % (name, url))
@@ -176,7 +194,9 @@ def wait_servers(servers):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--target", required=True, help="room number to find")
+    ap.add_argument("--target", default="", help="room number to find")
+    ap.add_argument("--standby", action="store_true", help="get everything ready, then read room numbers from stdin (see standby.py)")
+    ap.add_argument("--prefix", default="T", help="--standby: letters put before a number typed without any (140 -> T140)")
     ap.add_argument("--robot-id", required=True, help="raisin network id of the robot (its robot_nickname)")
     ap.add_argument("--gateway-id", default="room_finder_gw", help="raisin network id of the robot-side gateway")
     ap.add_argument("--id", default="room_finder_ai", help="raisin network id of this process")
@@ -202,6 +222,11 @@ def main():
     ap.add_argument("--log-debug-hz", type=float, default=float(os.environ.get("LOG_DEBUG_HZ", "0")),
                     help="also save that image (what :8082 shows) to <run>/debug_image at this rate (it is made at 2 Hz); 0 = off")
     a = ap.parse_args()
+    if not a.target and not a.standby:
+        ap.error("--target or --standby is needed")
+    if a.standby:
+        import standby
+        standby.claim_stdout()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
     rig = yaml.safe_load(open(a.rig))
 
@@ -210,12 +235,17 @@ def main():
     raisin_boot.preload()
     import raisin_py
     net = raisin_py.Net(a.id, a.iface)
-    robot = gw = None
+    if a.standby:
+        standby.CLOSERS.append(net.close)
+    robot, gw, n_wait = None, None, 0
     while robot is None or gw is None:
         robot = robot or net.connect(a.robot_id)
         gw = gw or net.connect(a.gateway_id)
         if robot is None or gw is None:
             logging.info("waiting for %s%s" % ("robot " + a.robot_id + " " if robot is None else "", "gateway " + a.gateway_id if gw is None else ""))
+            n_wait += 1
+            if a.standby and n_wait == 5:
+                standby.tell("  %s 연결을 기다리는 중입니다 ..." % ("로봇(%s)" % a.robot_id if robot is None else "게이트웨이"))
             time.sleep(1.0)
     logging.info("connected to robot '%s' and gateway '%s'" % (a.robot_id, a.gateway_id))
 
@@ -241,6 +271,8 @@ def main():
     if a.cameras == "local":
         import oak_local
         oak = oak_local.OakLocal(rig, rosless, stamp_host=a.stamp_host)
+        if a.standby:
+            standby.CLOSERS.append(oak.close)
         oak.open()      # also sets rig["hfov"] from the camera calibration
         for cam in rig["cameras"]:
             router.sub_routes["/%s/rgb" % cam] = oak.route(cam, "rgb")
@@ -279,9 +311,11 @@ def main():
             if item is None:
                 continue
             m, use_yaw = item
+            goal_box["busy"] = True
             payload = json.dumps({"x": m.pose.position.x, "y": m.pose.position.y, "yaw": rosless.quat_to_yaw(m.pose.orientation),
                                   "use_yaw": bool(use_yaw), "t": time.time()})
             ok, msg = net.call_string(gw, "room_finder/goal", payload, 3.0)
+            goal_box["busy"] = False
             if not ok:
                 logging.warning("goal rejected / lost: %s" % msg)
     threading.Thread(target=goal_worker, daemon=True).start()
@@ -302,8 +336,7 @@ def main():
 
     def on_finder(m):
         s = json.loads(m.data)
-        viz["finder"] = {k: s.get(k) for k in ("state", "target", "elapsed", "path_len", "item", "hint", "found", "label_xy")}
-        viz["finder"]["log"] = (s.get("log") or [])[-6:]
+        viz["finder"] = finder_view(s, viz["finder"])
         if s.get("looked"):   # every 2 s: the finder's looked-at cells (zlib + packbits), drawn by the viewer
             viz["looked"] = s["looked"]
 
@@ -335,11 +368,12 @@ def main():
         install_dummy_vlm()
     ws = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))   # the workspace holding this script
     out = a.out_dir or os.path.join(ws, "log", "room_finder_net", "%s_T%s" % (time.strftime("%Y%m%d_%H%M%S"), a.target))
-    os.makedirs(out, exist_ok=True)
-    if dbg is not None and a.log_debug_hz > 0:   # t_robot: the robot PC clock (odometry offset), to line up with the gateway's --log-dir
+    if not a.standby:
+        os.makedirs(out, exist_ok=True)
+    if dbg is not None and a.log_debug_hz > 0 and not a.standby:   # t_robot: the robot PC clock (odometry offset), to line up with the gateway's --log-dir
         dbg.record(os.path.join(out, "debug_image"), a.log_debug_hz,
                    clock=lambda: None if poses.offset is None else time.time() - poses.offset)
-    if oak is not None:
+    if oak is not None and not a.standby:
         oak.expo_file = open(os.path.join(out, "camera_exposure.jsonl"), "a")
     yolo = a.yolo
     if not yolo:   # the copy shipped in the ReasonNav checkout, else the training machine's path
@@ -522,7 +556,13 @@ def main():
         rosless.Node.param_overrides.setdefault(node, {})[name] = v
     # the GDINO and OCR servers must be up: 11-10 17:17 ran without the OCR server (no plate read by it) and nobody noticed
     po = rosless.Node.param_overrides.get("room_perception", {})
-    wait_servers([("GDINO", str(po.get("gdino_url") or "http://127.0.0.1:8765")), ("OCR", str(po.get("ocr_url") or ""))])
+    wait_servers([("GDINO", str(po.get("gdino_url") or "http://127.0.0.1:8765")), ("OCR", str(po.get("ocr_url") or ""))], standby.tell if a.standby else None)
+    if a.standby:
+        standby.Standby(a, ws, net, gw, router, rosless, oak, dbg, poses, viz, goal_box, goal_cv).loop()
+        if oak is not None:
+            oak.close()
+        net.close()
+        os._exit(0)
     import room_perception  # noqa: E402
     import room_finder  # noqa: E402
     perception = room_perception.RoomPerception()

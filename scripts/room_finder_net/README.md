@@ -70,17 +70,28 @@ HF_HUB_OFFLINE=1 GDINO_VENV=~/room_finder_venv ~/room_finder_deploy/ReasonNav/ro
 ## Real robot runs (Raibo2, KR-RND-2508-001, as of 2026-11-04)
 The defaults in `ai_main.py` / `rig_real.yaml` are the real-robot settings; nothing needs to be set for a normal run. Run from the
 workspace that holds these scripts (logs go to `<workspace>/log/room_finder_net/<time>_T<target>/`).
+**One script on the robot PC** (robot standing, `vel_cmd/autonomy` listening, mapping started in the GUI):
+```
+<ws>/scripts/room_finder_net/robot_pc/room_finder.sh          # INFLATE=0.55 ... for another inflation radius (default 0.60)
+```
+It starts the gateway here and, over ssh, GDINO, the OCR server and `ai_main --standby` on the AI PC (`ai_pc/standby.sh`: the finder
+settings and VLM models are set there). After ~15 s it says it is ready; then a room number (`140` = T140) starts a search in ~2.5 s,
+Enter stops the robot, the next number starts the next search, `q` or Ctrl-C stops the robot and ends everything. The cameras and
+models stay up between searches; the map, the landmarks, the AI PC run folder and the gateway log folder are new for each one
+(`run.json` in the run folder names the gateway log, the VLM models and the RF_PARAMS). Program logs: `log/room_finder_net/standby/<time>/`.
+
+The same by hand:
 ```
 # robot PC (after standing the robot up and starting mapping)
 cd <ws>/scripts/room_finder_net && source <ws>/ld_prefix_path.sh && \
   ~/room_finder_venv/bin/python robot_pc/robot_gateway.py --robot-id KR-RND-2508-001 --iface enxc84d442343c1 --map-bounds -100 -100 100 100 \
-  --map-res 0.05 --inflate 0.55 --transient-s 8 --log-dir
+  --map-res 0.05 --inflate 0.60 --transient-s 8 --goal-dedup 0.5 --log-dir
 # AI PC: GDINO (TensorRT, 960x720 engine for the 4:3 IMX378 frames) and the OCR server in one shell (Ctrl+C stops both), then the
 # finder in another one. ai_main waits until both servers answer.
 bash -c 'trap "kill 0" EXIT; HF_HUB_OFFLINE=1 ~/room_finder_venv/bin/python <ws>/scripts/room_finder_net/ai_pc/gdino_trt/gdino_server_trt.py --engine ~/gdino_trt/gdino_fp16.engine & ~/ocr_venv/bin/python <ws>/scripts/room_finder_net/ai_pc/ocr_server.py & wait'
 cd <ws>/scripts/room_finder_net && source <ws>/ld_prefix_path.sh && \
-  RF_PARAMS=room_finder.belief_sign_steer=true,room_finder.sign_seek=100,room_finder.sign_lock=true \
-  ROOM_FINDER_VLM=gpt-5.4-mini ROOM_FINDER_BELIEF_VLM=gpt-5-mini \
+  RF_PARAMS=room_finder.belief_sign_steer=true,room_finder.sign_seek=100,room_finder.sign_lock=true,room_finder.unreach_s=15,room_finder.unreach_block_s=90,room_finder.sign_keep_looked=true,room_finder.look_radius=3.0,room_finder.look_far=6.0,room_finder.plate_route_check=true,room_finder.belief_sign_facts=true,room_finder.sign_flow=true,room_finder.gap_penalty=40,room_finder.sign_no_back=true,room_perception.sign_dir_vote=true \
+  ROOM_FINDER_VLM=gpt-5.4-mini ROOM_FINDER_BELIEF_VLM=gpt-5.4-mini \
   ~/room_finder_venv/bin/python ai_pc/ai_main.py --target T113 --robot-id KR-RND-2508-001 --iface enP5p3s0 \
   --cameras local --rig ai_pc/rig_real.yaml --mmdev ~/ReasonNav/src/mm_dev --log-debug-hz 2
 ```
@@ -131,7 +142,7 @@ What was changed for the real building (env variable in `ai_main.py` = ReasonNav
 | sign re-reads (11-11) | a sign entry's corridor is the majority of the corridors found from its current reading; when a later read moves its arrow > 15 deg, the corridors of the earlier reading are dropped. 11-11 T140: 'T131~T150' was first read 43 deg off and gave a corridor back into the lobby; the corrected read found none of its own, so the wrong one stayed for 1000 s, cancelled the T101~T126 penalty on the west corridor and the robot went west |
 | sign entries without the target (11-11) | an entry whose range lists the target is certain; one that does not makes its way less likely, not impossible (a sign does not list every room: T111 is by 'T112~T126'). Its corridor ranks lower (`SIGN_NEG_PENALTY`) and the belief there is scaled down, but no candidate is removed, whatever the number gap. The VLM belief prompt says the same and no longer draws not_here circles from sign entries (only from plates) |
 | `ESCAPE_M=3 KEEP_TRYING=1` | the robot can end up in a pocket of the traversable map (a passage it drove through measures under the passage limit); the finder then plans from the nearest large region within 3 m. No give-up while frontiers are left: blocked goals are freed and tried again (`MAX_TIME` still ends a run). 11-11 T111: 12 traversable cells at the west end, every candidate unreachable, gave up after 30 s with the T110 / T111 corridor unexplored |
-| gateway `--inflate 0.55` (11-11) | the grey band in the :8081 viewer now reaches 0.55 m from obstacles, close to the finder's passage limit (`TRAV_OCC_M=0.57`): white = roughly where the robot's centre may go. Passages are judged from the hit positions either way; frontiers on free cells inside passages of ~1.2 m become very thin |
+| gateway `--inflate 0.60` (0.55 until 11-11; 0.60 the default since 12-17) | the grey band in the :8081 viewer now reaches 0.60 m from obstacles, close to the finder's passage limit (`TRAV_OCC_M=0.57`): white = roughly where the robot's centre may go. Passages are judged from the hit positions either way; frontiers on free cells inside passages of ~1.2 m become very thin |
 | `GDINO_PLATES=0` | GDINO plate boxes are no longer read by the VLM (OCR + door crops only; see the OCR server section) |
 | `OCR_VERIFY=1` + plate prompt | an OCR room number counts only after the VLM, shown the frame around it (the text boxed in red, >= 3 box widths each side; the OCR's text is not in the prompt), reads the same digits (one off allowed) and calls it a room plate: one check per number and place, reads wait for it, a no drops them. 11-10: '2026' on a poster at the start and the 0119 of an emergency phone sticker (042-350-0119) became rooms. The plate prompt of the door / GDINO path names phone / emergency numbers, years, stickers and posters as non-plates (the sticker was read as 0119 5 of 5 times before, 0 of 5 after). Debug image: white `T113 ?` = waiting, grey `2026 x` = rejected; `crops/ocrv_*.jpg` + `ocr_verify` events |
 | `TRAV_OCC_M=0.57` `FINDER_GRID_RES=0.1` + gateway `--map-res 0.05` (`--subcell 1` is the default) | passages: 1.10 / 1.12 m blocked, 1.2 m traversable at any wall angle (11-11). The gateway keeps where inside each 5 cm cell the lidar points hit (running mean, published as the obstacle value 101..125 = 1 cm steps; 100 = no position) and the finder measures a passage from those positions: traversable = a point of the cell >= 0.57 m from every hit (`passage_trav`: exact clearance at the cell centre plus the ridge towards the neighbour away from the nearest hit), then the map is folded into 10 cm cells for everything else. Why: with cell centres only, a wall is known to the cell; the 1.12 m passage at (-7.0, -2.7) read 1.10 m between cell centres and 0.525 let it in (11-11 14:00), while a 1.2 m corridor a degree off the grid steps to 1.15 m where its wall crosses a cell row, so no threshold did both. Simulated through the gateway's own code (on_cloud / publish_map) over angles 0-45 deg and grid offsets: 1.10 / 1.12 m pass 0 %, 1.2 / 1.25 m 100 % with 0-1 cm wall noise; with 2 cm noise 1.2 m mostly fails (the walls read narrower), 1.25 m passes. Without hit positions the finder uses 0.575 on 5 cm (1.2 m passes, 1.12 m may) or 0.5 on 10 cm and warns. Cost: the finder ~130 ms per 5 cm map, the gateway ~60 ms more per map. The 11-10 runs had the gateway at `--inflate 0.5`, so TRAV_CLEAR=0.1 passed ~1.3 m, not 1.0 m. The robot's own navigation still checks its footprint |
@@ -140,6 +151,7 @@ What was changed for the real building (env variable in `ai_main.py` = ReasonNav
 | ai_main start | waits (with an error line every 10 s) until the GDINO and OCR servers accept connections (17:17 ran without the OCR server) |
 | `FRONTIER_MIN_DIST=1.5` | a frontier's goal point is its cheapest cell >= 1.5 m away. A corridor's frontier starts at the robot, and its nearest cell (< 0.8 m) used to drop the whole frontier (11-10 T113: turned back out of the west corridor) |
 | gateway `--dynamic-cap 1.5 --dynamic-clear-s 3` | cells seen free before (people walking by) clear after 3 s without hits |
+| gateway `--goal-dedup 0.5` (flag, as in the sim; `--goal-resend-s 20`) | the AI PC repeats its goal twice a second; the same goal (< 0.5 m from the last one sent) is not sent again. Every `set_waypoints` resets the navigation plugin's count of "Start occupied" failures, so its recovery (step 0.3 m aside after 5 in a row) never ran. 12-17 T115: 27 s in front of an open door |
 | gateway `--transient-s 8` (flag) | cells never seen free and hit for < 8 s go back to unknown 15 s after their last hit (a person in an unexplored corridor); a wall glimpsed < 8 s does too |
 | `RF_PARAMS` agree_gain / agree_stall_s / sign_passed_m (not used) | the dev-PC sim "all" variant. Off on the robot since 11-10: the T101~T126 arrow points at an entrance 2 m away with the hallway running perpendicular, the VLM reads it literally, and "agreement" pulled the robot out of the right hallway twice |
 

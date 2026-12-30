@@ -24,6 +24,7 @@ class OakLocal:
         self.listeners = {}     # (cam, kind) -> [deliver]
         self.devices, self.stop = {}, threading.Event()
         self.stats, self.expo = {}, {}
+        self.last_rx = {}           # cam -> time of its last colour frame, also while no node listens (ai_main --standby)
         self.expo_file = None       # set by the runner: one JSON line per colour frame (exposure ms, ISO, mean grey)
         self.depth_buf, self.buf_lock, self._last_depth, self.pair_dt = {}, threading.Lock(), {}, {}
         self.mono2wall = time.time() - time.monotonic()   # depthai timestamps are steady_clock (= time.monotonic)
@@ -45,12 +46,28 @@ class OakLocal:
         mono = (int(sc.get("width", 640)), int(sc.get("height", 400)))
         oak = self.rig.get("oak", {})
         hfovs = []
+        # connecting takes ~7 s per camera (it boots): all at once, 24 s -> 9-13 s for three. Only the connection: building the
+        # pipelines in parallel as well crashed depthai (2026-12-17)
+        devs, errs = {}, {}
+
+        def connect(cam, ip):
+            try:
+                devs[cam] = self._connect(ip, tries)
+            except BaseException as e:  # noqa: BLE001  (SystemExit: not reachable)
+                errs[cam] = e
+        ths = [threading.Thread(target=connect, args=(cam, c["ip"])) for cam, c in self.rig["cameras"].items() if c.get("ip")]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join()
+        if errs:
+            raise SystemExit("; ".join(str(e) for e in errs.values()))
         for cam, c in self.rig["cameras"].items():
             ip = c.get("ip")
             if not ip:
                 log.warning("%s has no ip in the rig: not opened" % cam)
                 continue
-            dev = self._connect(ip, tries)
+            dev = devs[cam]
             pipe, qc, qd = self._build(dai, dev, cw, ch, fps, dw, dh, oak, mono)
             k = dev.readCalibration().getCameraIntrinsics(dai.CameraBoardSocket.CAM_A, cw, ch)
             hfovs.append(2.0 * math.atan(cw / (2.0 * k[0][0])))
@@ -193,6 +210,8 @@ class OakLocal:
             if f is None:
                 time.sleep(0.005)
                 continue
+            if kind == "rgb":
+                self.last_rx[cam] = time.time()
             ls = self.listeners.get((cam, kind))
             if not ls:
                 continue

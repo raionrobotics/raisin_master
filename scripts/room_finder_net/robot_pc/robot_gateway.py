@@ -15,7 +15,9 @@ Runs next to the robot's raisin node and does the three things the AI PC should 
   5. log (--log-dir) : what the viewer shows, saved to <dir>/<start time>/: state.jsonl (pose, goal, ... at --log-hz; 'viz' only
                    when the AI PC sent a new one) and map/<time ms>.npz (data int8 as published, x0, y0, res) every --log-map-s.
                    Times are this PC's clock (the AI PC's ai_main --log-debug-hz writes the robot clock next to its own).
-  Service `room_finder/stop` cancels the current goal.
+  Service `room_finder/stop` cancels the current goal.  Service `room_finder/run` {"op": "start" | "end", "target"}: a new search
+  begins with an empty map, trail and log folder (what restarting the gateway did); used by ai_main --standby.
+  Ctrl-C / SIGTERM cancels the robot's goal before the process ends.
 
   robot_gateway.py --robot-id <robot nickname> [--id room_finder_gw] [--iface lo]
 """
@@ -25,6 +27,7 @@ import json
 import logging
 import math
 import os
+import signal
 import sys
 import threading
 import time
@@ -60,11 +63,14 @@ class Gateway:
         self.frame = None           # frame id of the robot's navigation pose = frame of the waypoints
         self.has_goal = False
         self.goal = None
+        self.goal_use_yaw, self.goal_ok, self.goal_t, self.skipped = False, False, 0.0, 0      # --goal-dedup: about the last goal sent
         self.last_goal_t = 0.0
         self.watchdog_fired = False
         self.pending = None         # latest goal waiting to be sent: (x, y, yaw, use_yaw)
         self.cv = threading.Condition()
         self.sent = 0
+        self.closing = False
+        self.log_stop = None        # ends the current log folder
         # map
         res = a.map_res
         self.res = res
@@ -111,16 +117,13 @@ class Gateway:
         self.net.service_string("room_finder/goal", self.srv_goal)
         self.net.service_string("room_finder/stop", self.srv_stop)
         self.net.service_string("room_finder/viz", self.srv_viz)
+        self.net.service_string("room_finder/run", self.srv_run)
         threading.Thread(target=self.sender, daemon=True).start()
         threading.Thread(target=self.loop, daemon=True).start()
         if a.viz_port:
             threading.Thread(target=self.serve_viewer, daemon=True).start()
-        if a.log_dir:
-            base = a.log_dir if a.log_dir != "auto" else os.path.join(
-                os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "log", "room_finder_net", "gateway")   # <workspace>/log/...
-            d = os.path.abspath(os.path.join(os.path.expanduser(base), time.strftime("%Y%m%d_%H%M%S")))
-            threading.Thread(target=self.log_loop, args=(d,), daemon=True).start()
-            logging.info("logging the viewer state to %s" % d)
+        if a.log_dir and not a.log_on_run:
+            self.start_log()
         logging.info("map: rays <= %.1f m, scan sector +-%.0f deg, obstacles %.2f m below .. %.2f m above the lidar (lidar %.3f m above odom), inflation %.2f m"
                      % (a.scan_range, a.scan_fov, a.obstacle_below, a.obstacle_above, a.lidar_z, a.inflate))
         logging.info("gateway up: goals -> %s (frame from %s), map %dx%d @ %.2f m, watchdog %.0f s"
@@ -279,6 +282,8 @@ class Gateway:
             return False, "bad goal: %r" % e
         with self.lock:
             pose = self.pose
+        if self.closing:
+            return False, "gateway is closing"
         if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(yaw)):
             return False, "non-finite goal"
         if pose is None:
@@ -308,11 +313,59 @@ class Gateway:
                            "goal": self.goal, "watchdog_fired": self.watchdog_fired, "scans": self.scans, "trail": trail,
                            "viz": self.viz, "viz_age": None if not self.viz_t else round(time.time() - self.viz_t, 1)}).encode()
 
-    def log_loop(self, d):
+    def start_log(self):
+        """a new log folder <base>/<start time>; the one being written (if any) is closed"""
+        if self.log_stop is not None:
+            self.log_stop.set()
+        base = self.a.log_dir if self.a.log_dir != "auto" else os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "log", "room_finder_net", "gateway")   # <workspace>/log/...
+        d = os.path.abspath(os.path.join(os.path.expanduser(base), time.strftime("%Y%m%d_%H%M%S")))
+        self.log_stop = threading.Event()
+        threading.Thread(target=self.log_loop, args=(d, self.log_stop), daemon=True).start()
+        logging.info("logging the viewer state to %s" % d)
+        return d
+
+    def srv_run(self, payload):
+        try:
+            g = json.loads(payload or "{}")
+        except Exception as e:  # noqa: BLE001
+            return False, "bad request: %r" % e
+        if g.get("op") == "end":
+            if self.a.log_on_run and self.log_stop is not None:
+                threading.Timer(10.0, self.log_stop.set).start()      # keep the last seconds (the video ends 8 s after the finder)
+            return True, "ok"
+        if g.get("op") != "start":
+            return False, "unknown op"
+        with self.map_lock:
+            for m in (self.logodds, self.free_seen, self.last_hit, self.first_hit) + ((self.sub_x, self.sub_y, self.sub_n) if self.a.subcell else ()):
+                m.fill(0)
+            self.scans, self.transient_cleared = 0, 0
+            self.map_viz = self.map_last = None
+        with self.lock:
+            self.trail = []
+        self.viz, self.viz_t = {}, 0.0
+        d = self.start_log() if self.a.log_dir else ""
+        logging.info("new search for %s: map cleared" % g.get("target"))
+        return True, os.path.basename(d)
+
+    def shutdown(self):
+        """the robot keeps walking to its last waypoint when this process just disappears: cancel it first"""
+        self.closing = True
+        if self.goal is not None or self.pending is not None:
+            with self.cv:
+                self.pending = None
+            for _ in range(4):      # a call that is still under way in the sender thread can spoil the first reply
+                ok, msg = self.net.call_set_waypoints(self.robot, self.a.waypoint_service, [], 1.0)
+                if ok:
+                    break
+                time.sleep(0.1)
+            logging.info("goal cancelled" if ok else "goal NOT cancelled: %s" % msg)
+
+    def log_loop(self, d, stop):
         os.makedirs(os.path.join(d, "map"), exist_ok=True)
         viz_logged, map_logged_t = 0.0, 0.0
         with open(os.path.join(d, "state.jsonl"), "a") as f:
-            while True:
+            while not stop.is_set():
                 time.sleep(1.0 / max(self.a.log_hz, 0.1))
                 try:
                     with self.lock:
@@ -368,6 +421,23 @@ class Gateway:
             self.cv.notify()
         return True, "stopping"
 
+    def same_goal(self, item):
+        """--goal-dedup: the robot already has this goal (the last one sent, less than --goal-dedup m away), so do not send it again. The
+        navigation plugin starts counting its "Start occupied" failures anew with every set_waypoints; it steps aside after 5 in a row, one
+        a second, and the AI PC repeats its goal twice a second, so that never happened (2026-12-17 T115: 27 s in front of an open door).
+        Sent all the same: after --goal-resend-s, after a failed call, and when the robot reports that it has no goal any more."""
+        if self.a.goal_dedup <= 0 or self.goal is None or not self.goal_ok or item[0] == "stop":
+            return False
+        x, y, yaw, use_yaw = item
+        age = time.time() - self.goal_t
+        with self.lock:
+            idle = not self.has_goal
+        if age > self.a.goal_resend_s or (idle and age > 1.5) or use_yaw != self.goal_use_yaw:
+            return False
+        if use_yaw and abs((yaw - self.goal[2] + math.pi) % (2 * math.pi) - math.pi) > 0.2:
+            return False
+        return math.hypot(x - self.goal[0], y - self.goal[1]) < self.a.goal_dedup
+
     def sender(self):
         """latest goal wins; the (blocking) set_waypoints call never runs on a raisin service thread"""
         while True:
@@ -377,7 +447,10 @@ class Gateway:
                 item, self.pending = self.pending, None
             with self.lock:
                 frame = self.frame
-            if frame is None:
+            if frame is None or (self.closing and item[0] != "stop"):
+                continue
+            if self.same_goal(item):
+                self.skipped += 1
                 continue
             if item[0] == "stop":
                 ok, msg = self.net.call_set_waypoints(self.robot, self.a.waypoint_service, [], 5.0)
@@ -385,7 +458,7 @@ class Gateway:
             else:
                 x, y, yaw, use_yaw = item
                 ok, msg = self.net.call_set_waypoints(self.robot, self.a.waypoint_service, [(frame, x, y, use_yaw, yaw)], 5.0)
-                self.goal = (x, y, yaw)
+                self.goal, self.goal_use_yaw, self.goal_ok, self.goal_t = (x, y, yaw), use_yaw, ok, time.time()
             self.sent += 1
             if not ok:
                 logging.warning("set_waypoints failed: %s" % msg)
@@ -413,7 +486,7 @@ class Gateway:
                     p, hg = self.pose, self.has_goal
                 self.pub_status.publish(json.dumps({
                     "t": now, "pose": None if p is None else [round(v, 3) for v in p[:4]], "has_goal": hg, "goal": self.goal,
-                    "goals_sent": self.sent, "watchdog_fired": self.watchdog_fired, "scans": self.scans}))
+                    "goals_sent": self.sent, "goals_skipped": self.skipped, "watchdog_fired": self.watchdog_fired, "scans": self.scans}))
 
 
 def main():
@@ -426,6 +499,9 @@ def main():
     ap.add_argument("--status-topic", default="navigation/status")
     ap.add_argument("--waypoint-service", default="planning/set_waypoints")
     ap.add_argument("--max-goal-dist", type=float, default=8.0, help="reject goals farther than this from the robot (m)")
+    ap.add_argument("--goal-dedup", type=float, default=0.0,
+                    help="do not send a goal again that is less than this many metres from the last one sent; 0 = off (as the sim: 0.5)")
+    ap.add_argument("--goal-resend-s", type=float, default=20.0, help="--goal-dedup: send it again all the same after this many seconds")
     ap.add_argument("--watchdog", type=float, default=10.0, help="cancel the goal after this many seconds without a new goal")
     ap.add_argument("--map-res", type=float, default=0.1)
     ap.add_argument("--subcell", type=int, default=1,
@@ -452,16 +528,24 @@ def main():
     ap.add_argument("--viz-host", default="0.0.0.0", help="address the viewer listens on")
     ap.add_argument("--log-dir", nargs="?", const="auto", default="",
                     help="save what the viewer shows under this folder/<start time> (bare --log-dir: <workspace>/log/room_finder_net/gateway)")
+    ap.add_argument("--log-on-run", action="store_true", help="with --log-dir: no folder until a search starts (service room_finder/run), one per search")
     ap.add_argument("--log-hz", type=float, default=2.0, help="state.jsonl lines per second")
     ap.add_argument("--log-map-s", type=float, default=2.0, help="seconds between map snapshots")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
-    Gateway(a)
+    def interrupt(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, interrupt)      # a shell script starts this in the background, where Ctrl-C is ignored
+    gw = None
     try:
+        gw = Gateway(a)
         while True:
             time.sleep(1.0)
     except KeyboardInterrupt:
-        pass
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if gw is not None:
+            gw.shutdown()
     os._exit(0)
 
 

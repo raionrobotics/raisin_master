@@ -76,9 +76,11 @@ class DebugStream:
 
     def record(self, out_dir, hz, clock=None):
         """save the images (at most hz per second) as out_dir/<AI PC time ms>.jpg, listed in out_dir/frames.csv with the AI PC time
-        and clock() = the robot PC time (the AI PC clock is not NTP-synced: +55.8 s on 11-10), for lining up with the gateway log"""
+        and clock() = the robot PC time (the AI PC clock is not NTP-synced: +55.8 s on 11-10), for lining up with the gateway log.
+        Returns a function that ends the recording"""
         os.makedirs(out_dir, exist_ok=True)
         csv_path = os.path.join(out_dir, "frames.csv")
+        stop = threading.Event()
 
         def loop():
             new = not os.path.exists(csv_path)
@@ -86,10 +88,10 @@ class DebugStream:
                 if new:
                     csv.write("file,t_local,t_robot\n")
                 seq, last = -1, 0.0
-                while True:
+                while not stop.is_set():
                     seq, jpg = self.latest(seq, 5.0)
                     now = time.time()
-                    if jpg is None or now - last < 1.0 / hz - 0.05:
+                    if jpg is None or stop.is_set() or now - last < 1.0 / hz - 0.05:
                         continue
                     last = now
                     name = "%d.jpg" % int(now * 1000)
@@ -104,6 +106,7 @@ class DebugStream:
                         time.sleep(5.0)
         threading.Thread(target=loop, daemon=True).start()
         log.info("saving the detection images to %s (%.1f Hz)" % (out_dir, hz))
+        return stop.set
 
     def on_image(self, m):
         """router callback (perception thread): keep only the latest message"""
